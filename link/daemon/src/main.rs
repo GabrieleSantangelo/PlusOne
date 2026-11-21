@@ -355,7 +355,16 @@ impl Daemon {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let mine = |f: &plusone_link::mdns::Found| plusone_link::mdns::announces(f, &id, &ours, now);
             plusone_link::mdns::browse(SERVICE, Duration::from_secs(3), mine).map_err(|e| e.to_string())
-                .and_then(|all| all.into_iter().find(|f| mine(f)).map(|f| f.address).ok_or_else(|| "not found nearby".to_owned()))
+                .and_then(|all| match all.iter().find(|f| mine(f)) {
+                    Some(found) => Ok(found.address),
+                    None => {
+                        // What is there that is not this tablet: a lab's other tablets, say.
+                        let seen: Vec<String> = all.iter().map(|f| format!("{} at {}",
+                            f.txt.get("name").map_or("a tablet", |n| n.as_str()), f.address.ip())).collect();
+                        Err(if seen.is_empty() { "not found nearby".to_owned() }
+                            else { format!("not found nearby (others there: {})", seen.join(", ")) })
+                    }
+                })
         }).ok();
         let mut why = Vec::new();
         // Where it was reached before, or told it can be (over a cable, say),
@@ -376,9 +385,24 @@ impl Daemon {
                 None
             }
         };
-        for address in &remembered {
-            if let Some(session) = attempt(*address, &mut why) {
-                return Ok(session);
+        // All at once: each up to its 1.5 s, the first to answer taken (a tablet at the
+        // second of two addresses waited for the first's timeout).
+        let (tried, results) = std::sync::mpsc::channel();
+        for address in remembered.iter().copied() {
+            let (node, tried) = (self.node.clone(), tried.clone());
+            let _ = std::thread::Builder::new().name("link-dial".into()).spawn(move || {
+                let _ = tried.send((address, node.connect(address, Duration::from_millis(1500))));
+            });
+        }
+        drop(tried);
+        while let Ok((address, result)) = results.recv() {
+            match result {
+                Ok(session) if session.peer == device => {
+                    self.reached(device, address);
+                    return Ok(session);
+                }
+                Ok(session) => why.push(format!("{} answered at {address}", &session.peer[..8])),
+                Err(e) => why.push(e),
             }
         }
         match looking.map(|looking| looking.join()) {
@@ -400,7 +424,7 @@ impl Daemon {
                 }
             }
             Some(_) => {}  // where one of the tries was
-            None => {}
+            None => why.push("not heard over Bluetooth LE".into()),
         }
         Err(if why.is_empty() { "not reached".into() } else { why.join("; ") })
     }

@@ -24,10 +24,11 @@
   than the rate and no overuse for 2 s, the rate goes up 30 % a second (to
   twice what was acknowledged lately, 10 Mbit/s at least), where jitter's cut
   kept it at 3 Mbit/s for good, and the sound (Opus under 3 Mbit/s now, PCM over 5) and
-  the video followed it down. A Bluetooth path never takes the carrier's place
-  while the carrier is only suspect (a Wi-Fi's stall moved the screen onto it);
-  `PLUSONE_AUDIO_BT=1` with `PLUSONE_LINK_AUDIO_BT=1` sends the sound over it
-  (off: RFCOMM's bursts gave more gaps than the Wi-Fi).
+  the video followed it down. `PLUSONE_AUDIO_BT=1` with
+  `PLUSONE_LINK_AUDIO_BT=1` sends the sound over a Bluetooth path (off: RFCOMM's
+  bursts gave more gaps than the Wi-Fi; and a Bluetooth reserve takes the
+  carrier's place while the Wi-Fi is suspect, as it always did: the session never
+  detaches, the screen on 0.9 Mbit/s until the Wi-Fi is the carrier again).
 - **The desktop's frames each on a stream of their own** (test build,
   `PLUSONE_LINK_VIDEO_STREAMS=0` turns it off): on QUIC a frame of the
   desktop goes on a QUIC stream of its own, what is lost of it sent again

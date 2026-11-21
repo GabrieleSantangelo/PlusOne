@@ -148,8 +148,17 @@ impl Wake {
     }
 }
 
-/// The networks of this machine's interfaces that are up (not loopback):
-/// each as one of its addresses and its netmask.
+/// Whether an interface is one of this machine's own virtual networks (a Docker or
+/// libvirt bridge, a veth): no tablet is on those, and their wide ranges (Docker's
+/// /20 pools) took a Wi-Fi Direct group's address (192.168.49.1) for a network this PC
+/// is on, and dialled it (20/11: two timeouts a try).
+pub fn virtual_interface(name: &str) -> bool {
+    name.starts_with("veth") || name.starts_with("docker") || name.starts_with("virbr")
+        || std::path::Path::new(&format!("/sys/class/net/{name}/bridge")).exists()
+}
+
+/// The networks of this machine's interfaces that are up (not loopback, not its
+/// own virtual ones): each as one of its addresses and its netmask.
 pub fn networks() -> Vec<(std::net::IpAddr, std::net::IpAddr)> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let mut found = Vec::new();
@@ -173,7 +182,10 @@ pub fn networks() -> Vec<(std::net::IpAddr, std::net::IpAddr)> {
     while !at.is_null() {
         let entry = unsafe { &*at };
         let flags = entry.ifa_flags as libc::c_int;
-        if flags & libc::IFF_UP != 0 && flags & libc::IFF_LOOPBACK == 0 {
+        let name = if entry.ifa_name.is_null() { String::new() } else {
+            unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy().into_owned()
+        };
+        if flags & libc::IFF_UP != 0 && flags & libc::IFF_LOOPBACK == 0 && !virtual_interface(&name) {
             if let (Some(address), Some(mask)) = (ip(entry.ifa_addr), ip(entry.ifa_netmask)) {
                 found.push((address, mask));
             }
@@ -229,5 +241,11 @@ mod network_tests {
         for (address, _mask) in networks() {
             assert!(on_link(address));
         }
+    }
+
+    #[test]
+    fn a_dockers_bridge_or_a_veth_is_no_network_of_a_tablet() {
+        assert!(virtual_interface("veth1a2b3c") && virtual_interface("docker0") && virtual_interface("virbr0"));
+        assert!(!virtual_interface("wlan0") && !virtual_interface("p2p-wlan0-0") && !virtual_interface("enx3c52a17783d6"));
     }
 }
