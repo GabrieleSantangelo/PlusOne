@@ -114,6 +114,7 @@ def test_the_tablet_ending_it_ends_it(monkeypatch):
 
 
 def test_why_the_desktop_in_the_app_ended_is_said(monkeypatch):
+    monkeypatch.setattr(engine, "RECONNECTS", 0)  # (looked for again: the tests below)
     for error, said in ((TimeoutError(110, "timed out"), "The tablet is no longer reachable"),
                         (RuntimeError("enc: failed"), "The desktop stopped: {error}")):
         controller = app_controller(monkeypatch)
@@ -156,3 +157,51 @@ def test_the_desktop_locked_is_told_to_the_display_now_and_to_one_started_later(
     assert display.gated == (True, True)  # started while locked: gated from the first frame
     controller.gate(False, True)
     assert display.gated == (False, True)
+
+
+def test_a_tablet_lost_while_it_streamed_is_looked_for_again(monkeypatch):
+    waiting = []
+    monkeypatch.setattr(engine.GLib, "timeout_add_seconds", lambda seconds, callback: waiting.append(callback))
+    controller = app_controller(monkeypatch)
+    controller.start()
+    shown = FakeAppDisplay.made[0]
+    shown.callbacks["on_started"]((1920, 1200, 60))
+    shown.callbacks["on_ended"](OSError("no ack"), True)
+    assert controller.state == State.CONNECTING and controller.detail[0] == "Looking for {name} again…"
+    assert not controller.running and len(FakeAppDisplay.made) == 1
+    waiting.pop()()  # its turn: a session again (its search is appdisplay's)
+    assert len(FakeAppDisplay.made) == 2 and controller.running
+    # It streams again: counted from none.
+    FakeAppDisplay.made[1].callbacks["on_started"]((1920, 1200, 60))
+    assert controller._reconnects == 0 and controller.state == State.STREAMING
+    # The search for it finds nothing: said, as a session that never showed.
+    FakeAppDisplay.made[1].callbacks["on_ended"](OSError("no ack"), True)
+    waiting.pop()()
+    FakeAppDisplay.made[2].callbacks["on_ended"](TimeoutError("nothing"), False)
+    assert controller.state == State.ERROR and not controller.running
+
+
+def test_the_tablet_lost_again_and_again_is_given_up_at_last(monkeypatch):
+    monkeypatch.setattr(engine.GLib, "timeout_add_seconds", lambda seconds, callback: None)
+    monkeypatch.setattr(engine, "RECONNECTS", 1)
+    controller = app_controller(monkeypatch)
+    controller.start()
+    controller.app_display.callbacks["on_started"]((1920, 1200, 60))
+    controller._reconnects = 1  # (looked for once already, with no stream between)
+    controller.app_display.callbacks["on_ended"](OSError("no ack"), True)
+    assert controller.state == State.IDLE and controller.detail[0] == "The tablet is no longer reachable"
+
+
+def test_stopping_while_the_tablet_is_looked_for_again_cancels_it(monkeypatch):
+    waiting = []
+    monkeypatch.setattr(engine.GLib, "timeout_add_seconds", lambda seconds, callback: waiting.append(callback))
+    controller = app_controller(monkeypatch)
+    controller.start()
+    shown = FakeAppDisplay.made[0]
+    shown.callbacks["on_started"]((1920, 1200, 60))
+    shown.callbacks["on_ended"](OSError("no ack"), True)
+    assert controller.state == State.CONNECTING
+    controller.stop()
+    assert controller.state == State.IDLE
+    waiting.pop()()  # its turn comes: nothing starts
+    assert len(FakeAppDisplay.made) == 1 and not controller.running

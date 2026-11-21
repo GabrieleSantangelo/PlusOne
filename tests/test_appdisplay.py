@@ -1499,3 +1499,83 @@ def test_video_streams_off_takes_the_frames_as_before(monkeypatch):
     assert [len(m) for m in got[:2]] == [plusone_link.MAX_DATAGRAM, appdisplay.VIDEO_HEADER.size + 1]
     assert got[2:] == [PONG]
     packets.close()
+
+
+def bare_display():
+    display = appdisplay.AppDisplay.__new__(appdisplay.AppDisplay)
+    display._stopped = threading.Event()
+    display._daemon_up, display._why_not_found = False, ""
+    display.mode = (1920, 1200, 60)
+    return display
+
+
+def test_the_tablet_not_answering_is_asked_again_while_the_daemon_is_there(monkeypatch):
+    monkeypatch.setattr(appdisplay, "SEARCH_EVERY", 0.01)
+    monkeypatch.setattr(appdisplay, "SEARCH_FOR", 5.0)
+    display = bare_display()
+    answers = [None, None, ("packets", {"type": "display-ready"})]
+
+    def attempt():
+        display._daemon_up = True
+        display._why_not_found = "timed out"
+        return answers.pop(0)
+
+    display._over_the_link = attempt
+    assert display._over_the_link_searching() == ("packets", {"type": "display-ready"}) and not answers
+
+
+def test_no_daemon_or_no_such_tablet_is_not_asked_again(monkeypatch):
+    monkeypatch.setattr(appdisplay, "SEARCH_EVERY", 0.01)
+    display = bare_display()
+    calls = []
+    display._over_the_link = lambda: calls.append(1)  # the daemon not there (_daemon_up stays False)
+    assert display._over_the_link_searching() is None and len(calls) == 1
+
+    def paired_none():
+        display._daemon_up, display._why_not_found = True, "not a paired tablet"
+
+    display._over_the_link = paired_none
+    assert display._over_the_link_searching() is None
+
+
+class FakeControl:
+    """The app's control channel: answers the first acks, then nothing (or never)."""
+
+    def __init__(self, answer):
+        self.answer, self.sent, self.queue = answer, [], []
+
+    def send(self, data):
+        message = json.loads(data)
+        self.sent.append(message)
+        if message.get("type") == "ack" and len(self.sent) <= self.answer:
+            self.queue.append(json.dumps({"type": "ack", "n": message["n"]}).encode())
+
+    def recv(self, timeout=None):
+        if self.queue:
+            return self.queue.pop(0)
+        time.sleep(min(timeout or 0.01, 0.01))
+        return None
+
+
+def watched(control, monkeypatch, seconds=0.6):
+    monkeypatch.setattr(appdisplay, "ACK_EVERY", 0.05)
+    monkeypatch.setattr(appdisplay, "ACK_WAIT", 0.05)
+    display = bare_display()
+    packets = types.SimpleNamespace(control=control)
+    reply = {"type": "display-ready", "width": 2880, "height": 1800, "refresh": 90}
+    display.encoder = "x264"
+    threading.Timer(seconds, display._stopped.set).start()
+    return display, packets, reply
+
+
+def test_a_tablet_that_stops_answering_its_acks_is_lost(monkeypatch):
+    display, packets, reply = watched(FakeControl(answer=2), monkeypatch)
+    with pytest.raises(appdisplay.TabletSilent):
+        display._run_over_the_link(packets, reply)
+    assert len([m for m in packets.control.sent if m.get("type") == "ack"]) >= 3
+
+
+def test_an_app_that_never_answers_an_ack_is_not_lost_nor_asked_for_ever(monkeypatch):
+    display, packets, reply = watched(FakeControl(answer=0), monkeypatch, seconds=0.8)
+    display._run_over_the_link(packets, reply)  # (to stop(): no TabletSilent)
+    assert len([m for m in packets.control.sent if m.get("type") == "ack"]) == 3

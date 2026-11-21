@@ -69,7 +69,15 @@ class ChannelLink(private val control: MessageChannel, pc: String, private val p
     /** Until the PC says "stop" or closes it (or the link's session is over:
      * its own liveness, no silence to time out here). */
     override fun hold(silentMs: Int) {
-        while (receive().optString("type") != "stop") continue
+        while (true) {
+            val message = receive()
+            when (message.optString("type")) {
+                "stop" -> return
+                // The PC's ack, each few seconds while it streams: answered as it came, so that it knows
+                // the tablet is there (and looks for it again, by mDNS and Bluetooth LE, if it is not).
+                "ack" -> send(JSONObject().put("type", "ack").put("n", message.optInt("n")))
+            }
+        }
     }
 
     override fun close() = control.shutdown()

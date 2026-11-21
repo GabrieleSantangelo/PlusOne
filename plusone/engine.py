@@ -8,6 +8,8 @@ import importlib.util
 import threading
 from dataclasses import dataclass
 
+from gi.repository import GLib
+
 from . import link, log, media
 from .link import Tablets
 
@@ -86,6 +88,13 @@ def why_not(error, name):
     return "{error}", {"error": str(error)}
 
 
+# A session that was up and lost (the tablet no longer answers its acks, or moved): looked for again this
+# many times in a row (each a search of appdisplay.SEARCH_FOR seconds: the addresses it had, mDNS, Bluetooth LE),
+# RECONNECT_AFTER seconds apart, before it is given up. One that streams again counts from none.
+RECONNECTS = 3
+RECONNECT_AFTER = 2
+
+
 class Controller:
     def __init__(self, settings, on_state=None, tablets=None):
         self.settings = settings
@@ -101,6 +110,8 @@ class Controller:
         # Each start() a new one: an older session's callbacks change nothing.
         self._generation = 0
         self._lock = threading.Lock()
+        self._reconnects = 0
+        self._reconnecting = False  # a search for the tablet again is waiting its turn
 
     @property
     def running(self):
@@ -133,6 +144,12 @@ class Controller:
     def stop(self, reason="", **args):
         """reason: English template shown with the idle state (see i18n), formatted with args."""
         if not self._running:
+            if self._reconnecting:  # Stop while it looks for the tablet again
+                self._reconnecting = False
+                self._reconnects = 0
+                with self._lock:
+                    self._generation += 1
+                self._set_state(State.IDLE, reason, **args)
             return
         with self._lock:
             self._running = False
@@ -160,6 +177,7 @@ class Controller:
 
         def started(mode, screen=None):
             if generation == self._generation:
+                self._reconnects = 0
                 self.mode = mode
                 if screen:
                     self.tablets.screen_seen(screen)  # the window offers its sizes
@@ -185,7 +203,11 @@ class Controller:
                 if error is None or isinstance(error, EOFError):
                     self.stop("The tablet closed the desktop")  # Back or Stop there
                 elif isinstance(error, OSError):
-                    self.stop("The tablet is no longer reachable")  # off, or off the network
+                    if self._reconnects < RECONNECTS:
+                        self._look_again(tablet)  # off, or moved: asked again, looked for anew
+                    else:
+                        self._reconnects = 0
+                        self.stop("The tablet is no longer reachable")
                 else:
                     self.stop("The desktop stopped: {error}", error=str(error))
             else:
@@ -208,6 +230,26 @@ class Controller:
         self.gated = (closed, active)
         if self.app_display is not None:
             self.app_display.gate(closed, active)
+
+    def _look_again(self, tablet):
+        """The session was up and is lost: the tablet looked for again in RECONNECT_AFTER seconds (its address
+        may have changed: the search tries mDNS and Bluetooth LE), unless the user stops it meanwhile."""
+        self._reconnects += 1
+        with self._lock:
+            self._running = False
+            self._generation += 1
+            token = self._generation
+        self._reconnecting = True
+        log(f"app display: the tablet is lost; looking for it again ({self._reconnects} of {RECONNECTS})")
+        self._set_state(State.CONNECTING, "Looking for {name} again…", name=tablet.name)
+
+        def again():
+            if token == self._generation and self._reconnecting and not self._running:
+                self._reconnecting = False
+                self.start()
+            return False
+
+        GLib.timeout_add_seconds(RECONNECT_AFTER, again)
 
     def _end_app(self):
         if self.app_display is not None:

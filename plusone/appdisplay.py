@@ -35,6 +35,15 @@ VIDEO, KEYFRAME, PING, PONG, STATS, INPUT = 1, 2, 3, 4, 5, 6
 VIDEO_HEADER = struct.Struct("!BBIHHq")  # kind, flags, frame, index, count, captured
 # H.264 per packet: with the header, nonce and tag, one Ethernet frame.
 PAYLOAD = 1472 - VIDEO_HEADER.size - NONCE.size - TAG
+# Connecting: the tablet is asked for its answer (a real ack: the channels opened and the display request
+# answered), and again, looking for it anew each time (mDNS, Bluetooth LE: its address may have changed),
+# every SEARCH_EVERY seconds for SEARCH_FOR. While it streams: an ack each ACK_EVERY seconds, and the
+# tablet silent for ACK_MISSES of them is lost (TabletSilent: the engine looks for it again).
+SEARCH_FOR = 45.0
+SEARCH_EVERY = 4.0
+ACK_EVERY = 4.0
+ACK_WAIT = 4.0
+ACK_MISSES = 2
 MIN_KEYFRAME_GAP = 0.25  # seconds; the app asks again until one comes
 # A keyframe counts as still on its way this long at most (s): realtime waits
 # 100 ms at most in the link (quic.rs LATE); past it what waits is not its
@@ -1579,6 +1588,10 @@ LOOK = 15  # s an app not found yet is looked for (a sleeping tablet's Wi-Fi ans
 LOOK_EVERY = 1  # s between looks: the discovery's refresh asks again each time
 
 
+class TabletSilent(OSError):
+    """The tablet answered no ack for ACK_MISSES times in a row: gone, or its Wi-Fi asleep, or moved."""
+
+
 class AppDisplay:
     """A display session with the paired tablet's app: the virtual monitor
     (or a test pattern), its stream, the fingers and the pen, for as long as
@@ -1600,6 +1613,7 @@ class AppDisplay:
         self.on_paused = on_paused or (lambda paused: None)
         self.channel = self.monitor = self.streamer = self.link = None
         self.codec = "h264"  # what the tablet takes too (_run_over_the_link)
+        self._daemon_up, self._why_not_found = False, ""
         self.tablet_size = None  # what the app said its screen is
         self.started = False
         self.gated, self.seat_active = False, True  # seat.py's, for the streamer
@@ -1635,6 +1649,7 @@ class AppDisplay:
             connection = plusone_link.Link()
         except plusone_link.LinkError:
             return None
+        self._daemon_up = True
         channels = []
         try:
             device = next((d["id"] for d in connection.devices() if d["id"].startswith(self.app_id)), None)
@@ -1668,14 +1683,33 @@ class AppDisplay:
             connection.close()
             if not isinstance(e, plusone_link.LinkError):
                 raise
+            self._why_not_found = str(e)
             log("app display: not over the link:", e)
             return None
         return packets, reply
 
+    def _over_the_link_searching(self):
+        """_over_the_link(), and again every SEARCH_EVERY seconds for SEARCH_FOR while the daemon is
+        there and the tablet paired but does not answer: each try reaches it anew (the addresses it had,
+        then mDNS, then Bluetooth LE), so a tablet that moved to another address is found."""
+        deadline = time.monotonic() + SEARCH_FOR
+        tries = 0
+        while True:
+            tries += 1
+            self._daemon_up = False
+            found = self._over_the_link()
+            if found is not None or self._stopped.is_set() or not self._daemon_up \
+                    or self._why_not_found.startswith("not a paired") or time.monotonic() + SEARCH_EVERY > deadline:
+                return found
+            log(f"app display: no answer from the tablet (try {tries}); again in {SEARCH_EVERY:.0f} s, "
+                f"looking for it on the network and over Bluetooth LE")
+            if self._stopped.wait(SEARCH_EVERY):
+                return None
+
     def _run(self):
         error = None
         try:
-            over_link = self._over_the_link()
+            over_link = self._over_the_link_searching()
             if over_link is not None:
                 self._run_over_the_link(*over_link)
                 return
@@ -1764,13 +1798,38 @@ class AppDisplay:
             width, height = auto_size(self.tablet_size)
         self.mode = (width, height, fps)
         GLib.idle_add(once(self._open))
-        # Until the app ends it (its control channel's end), or stop().
+        # Until the app ends it (its control channel's end), or stop(); an ack each ACK_EVERY seconds
+        # meanwhile (an app that never answers one is not asked again).
+        sent, pending, last, misses, ever = 0, None, 0.0, 0, False
         while not self._stopped.is_set():
-            try:
-                if packets.control.recv(timeout=0.5) == b"":
+            now = time.monotonic()
+            if pending is not None and now - pending[1] > ACK_WAIT:
+                pending, misses = None, misses + 1
+                if misses >= ACK_MISSES and ever:
+                    raise TabletSilent(f"the tablet answered no ack in {misses * ACK_EVERY:.0f} s")
+                if misses >= 3 and not ever:
+                    last = float("inf")  # an app of before: never asked again
+            if pending is None and last != float("inf") and now - last >= ACK_EVERY:
+                sent += 1
+                try:
+                    packets.control.send(json.dumps({"type": "ack", "n": sent}).encode())
+                except (OSError, ValueError):
                     return
+                pending, last = (sent, now), now
+            try:
+                got = packets.control.recv(timeout=0.5)
             except (OSError, ValueError):
                 return
+            if got == b"":
+                return
+            if got:
+                try:
+                    message = json.loads(got)
+                except ValueError:
+                    continue
+                if isinstance(message, dict) and message.get("type") == "ack" and pending is not None \
+                        and message.get("n") == pending[0]:
+                    pending, misses, ever = None, 0, True
 
     # -- the main loop ---------------------------------------------------------
     def _open(self):

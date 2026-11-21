@@ -162,6 +162,7 @@ _IT = {
     "{name}: paused while Plus One is not on its screen": "{name}: in pausa finché Plus One non è sul suo schermo",
     "The tablet closed the desktop": "Il tablet ha chiuso il desktop",
     "The tablet is no longer reachable": "Il tablet non è più raggiungibile",
+    "Looking for {name} again…": "Cerco di nuovo {name}…",
     # 0.9: the app only
     "Needs python3-cryptography": "Serve python3-cryptography",
     "On {name}, let Plus One display over other apps, or open it":
