@@ -45,6 +45,17 @@ IN_USE_AFTER = 0.2  # seconds a program holds the device before the tablet is as
 IDLE_AFTER = 3      # seconds without one before the tablet stops
 SILENT_FOR = 5      # seconds of a session without a packet before it is made again
 LIVE_GAP = 0.5      # seconds without the tablet's picture before the webcam shows black
+WRITER_QUEUE = 2    # frames the webcam's writer holds for a v4l2 device that is slow to take them
+# The tablet's encoder makes a key frame only when asked (its interval is an hour): one
+# lost, or broken by a loss in its own burst, and the picture stays black until the next
+# loss makes the decoder ask again (34 s, seen). No picture for STALL_AFTER seconds while
+# packets come, and a key frame is asked for again, each ASK_EVERY seconds.
+STALL_AFTER = 1.0
+ASK_EVERY = 1.5
+FREEZE_MAX = 10.0  # seconds the last picture stays, a session's stall (the display does as much: it keeps
+# its last frame), and then black: the tablet is not coming back soon
+ASK_MOST = 6.0  # seconds: asking again waits twice as long each time, to this much. A key frame
+# is a burst (100-170 KB at 1080p) and on a network that is stalling each one adds to the loss.
 MIC_FEED = "plusone-mic-feed"  # the streams Plus One feeds the microphone with: MIC_FEED-<n>
 # ns of sound that may wait before the oldest goes: what waits stays, as delay,
 # once the sound comes as fast as it is played (160 ms measured 235 end to end).
@@ -111,6 +122,92 @@ def voice(noise):
               f"! {deep_filter} min-processing-threshold=-10 max-erb-processing-threshold=30 "
               f"max-df-processing-threshold=20")
     return (f"{neural} ! {level}" if deep_filter else level), noise
+
+
+# DeepFilterNet's plugin writes "Underrun detected" to stderr for each frame it is late
+# with and, should it stay late, panics: the whole process aborts, the webcam and the
+# microphone with it (seen: 100 s after the first). So many in so many seconds, and the
+# microphone goes on without it (Microphone.overloaded).
+UNDERRUN = b"Underrun detected"
+UNDERRUN_LINES = 25
+UNDERRUN_WINDOW = 10.0
+
+
+class Underruns:
+    """Whether the noise reduction's underruns (note(), at the time of each) came
+    UNDERRUN_LINES within UNDERRUN_WINDOW seconds."""
+
+    def __init__(self, lines=UNDERRUN_LINES, window=UNDERRUN_WINDOW):
+        self.lines, self.window = lines, window
+        self.times = collections.deque()
+        self._lock = threading.Lock()  # noted on the stderr pump's thread, cleared on the main one
+
+    def note(self, now):
+        with self._lock:
+            self.times.append(now)
+            while self.times and now - self.times[0] > self.window:
+                self.times.popleft()
+            return len(self.times) >= self.lines
+
+    def clear(self):
+        with self._lock:
+            self.times.clear()
+
+
+_stderr_watchers = []
+_stderr_tee = False
+
+
+def watch_stderr(on_line):
+    """on_line(bytes) for each line the process writes to stderr (a plugin's, which
+    no log call of ours sees), which still goes where it went. One thread, once
+    per process; False if stderr cannot be taken over."""
+    global _stderr_tee
+    if on_line not in _stderr_watchers:  # asked again with each session: one watcher, not one more each time
+        _stderr_watchers.append(on_line)
+    if _stderr_tee:
+        return True
+    try:
+        original = os.dup(2)
+        read, write = os.pipe()
+        os.dup2(write, 2)
+        os.close(write)
+    except OSError:
+        return False
+    _stderr_tee = True
+
+    def pump():
+        pending = b""
+        while True:
+            try:
+                data = os.read(read, 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            try:
+                os.write(original, data)
+            except OSError:
+                pass  # the terminal gone: still drained, or the process blocks on it
+            pending += data
+            *lines, pending = pending.split(b"\n")
+            pending = pending[-4096:]
+            for line in lines:
+                for watcher in list(_stderr_watchers):
+                    try:
+                        watcher(line)
+                    except Exception:  # noqa: BLE001 - a watcher's fault must not stop the draining
+                        pass
+
+    threading.Thread(target=pump, name="plusone-stderr", daemon=True).start()
+    return True
+
+
+def force_key_unit():
+    """The structure of an upstream key frame request (GstForceKeyUnit), parameter set and all."""
+    structure = Gst.Structure.new_empty("GstForceKeyUnit")
+    structure.set_value("all-headers", True)
+    return structure
 
 
 def h264_decoder():
@@ -485,6 +582,13 @@ class Camera(Device):
         self._black_timer = None  # (Device's _timer is the in-use one)
         self._fast = None  # the timer's pace: a program reading, or not
         self._live_at = 0.0  # monotonic time of the tablet's last frame
+        self._last = None  # that frame, kept to show while the tablet's picture stalls
+        self._chain = None  # the receiving chain of the session in progress (its sink takes the key frame asked for)
+        self._chain_at = 0.0  # when it was made
+        self._stalled_at = None  # since when the picture is missing, once STALL_AFTER seconds have passed
+        self._asked_at = 0.0
+        self._asks = 0  # key frames asked for since the picture went
+        self._stall_timer = None
         self.restart_when_idle = False  # Devices.restart_camera
 
     def enable(self):
@@ -511,7 +615,12 @@ class Camera(Device):
         self._black_frame = bytes((16, 128)) * (width * height)
         try:
             for path in paths:
+                # A queue of two at most, the older frame dropped: a program that reads
+                # slowly (or has the device open and does not read) blocks v4l2sink,
+                # and an appsrc without a limit queued every frame meanwhile (4 MB each at
+                # 1080p, 30 a second: gigabytes, and seconds of lag on the webcam).
                 writer = Gst.parse_launch(f"appsrc name=frames is-live=true do-timestamp=true format=time "
+                                          f"max-bytes=0 max-buffers={WRITER_QUEUE} leaky-type=downstream "
                                           f"caps={self.out} ! v4l2sink device={path} sync=false")
                 self.writers.append(writer)  # from now on disable() takes it down
                 bus = writer.get_bus()
@@ -542,9 +651,16 @@ class Camera(Device):
             frames.emit("push-buffer", buffer)
 
     def _black(self):
-        """Black, when the tablet's picture is not coming (its timer)."""
-        if self.frames and time.monotonic() - self._live_at > LIVE_GAP:
-            self._write(Gst.Buffer.new_wrapped(self._black_frame))
+        """When the tablet's picture is not coming (its timer): in a session, its last
+        picture for up to FREEZE_MAX seconds (a stall is a frozen picture, as on the
+        display, not a black one), else black."""
+        gap = time.monotonic() - self._live_at
+        if self.frames and gap > LIVE_GAP:
+            if self._last is not None and self.feed and gap < FREEZE_MAX:
+                self._write(self._last.copy())  # the frame's memory shared, not copied
+            else:
+                self._last = None
+                self._write(Gst.Buffer.new_wrapped(self._black_frame))
         return True
 
     def _pace(self, fast):
@@ -557,6 +673,8 @@ class Camera(Device):
 
     def disable(self):
         self.stop_feed()
+        self._chain = None
+        self._last = None
         if self._black_timer:
             GLib.source_remove(self._black_timer)
         self._black_timer = self._fast = None
@@ -588,6 +706,10 @@ class Camera(Device):
     def end(self):
         self.stop_feed()
         self._live_at = 0.0  # black at the next tick, not half a second later
+        self._last = None
+        self._chain = None
+        self._stalled_at = None
+        self._asks = 0
         if self.restart_when_idle:
             GLib.idle_add(once(self.app.devices.restart_camera))  # its new size, now
 
@@ -607,6 +729,39 @@ class Camera(Device):
                                                       f"! {self.out} ! appsink name=decoded emit-signals=true "
                                                       f"sync=false max-buffers=2 drop=true")
         chain.get_by_name("decoded").connect("new-sample", self._decoded_frame)
+        self._chain, self._chain_at, self._stalled_at = chain, time.monotonic(), None
+        if self._stall_timer is None:
+            self._stall_timer = GLib.timeout_add(500, self._watch_picture)
+
+    def _watch_picture(self):
+        """Its timer: no picture for STALL_AFTER seconds while the session is up, a
+        key frame again (and a line in the log, with how long it took)."""
+        if not self._chain:
+            self._stall_timer = None
+            return False  # no session: the timer goes, the next one makes it again
+        now = time.monotonic()
+        gap = now - max(self._live_at, self._chain_at)
+        if gap > STALL_AFTER:
+            if self._stalled_at is None:
+                self._stalled_at = now - gap
+                log(f"camera: no picture for {gap:.1f} s: asking for a key frame")
+            if now - self._asked_at >= min(ASK_EVERY * 2 ** self._asks, ASK_MOST):
+                self._asked_at = now
+                self._asks += 1
+                self._key_frame()
+        elif self._stalled_at is not None:
+            log(f"camera: the picture is back after {now - self._stalled_at:.1f} s")
+            self._stalled_at = None
+            self._asks = 0
+        return True
+
+    def _key_frame(self):
+        """A key frame from the tablet: upstream from the chain's sink, as the depayloader
+        does after a loss (webrtcbin sends the PLI)."""
+        pad = self._chain.get_static_pad("sink") if self._chain else None
+        if pad is not None:
+            event = Gst.Event.new_custom(Gst.EventType.CUSTOM_UPSTREAM, force_key_unit())
+            pad.push_event(event)
 
     def _decoded_frame(self, sink):
         # The writer's own time on it (do-timestamp), not the session's.
@@ -614,6 +769,7 @@ class Camera(Device):
         buffer.pts = buffer.dts = Gst.CLOCK_TIME_NONE
         self._live_at = time.monotonic()
         if self.feed:
+            self._last = buffer
             self._write(buffer)
         return Gst.FlowReturn.OK
 
@@ -809,6 +965,33 @@ class Microphone(AudioDevice):
     def __init__(self, app):
         super().__init__(app, "microphone")
         self._streams = itertools.count(1)
+        self._underruns = Underruns()
+        self._light = False  # DeepFilterNet could not keep up: the tablet's noise reduction until Plus One restarts
+        self._overloaded_asked = False
+
+    def _watch_underruns(self):
+        if self._light:
+            return
+        self._underruns.clear()
+        self._overloaded_asked = False
+        watch_stderr(self._stderr_line)
+
+    def _stderr_line(self, line):
+        # On the stderr pump's thread: counted here, acted on in the main loop.
+        if UNDERRUN in line and self.feed and not self._light and self._underruns.note(time.monotonic()) \
+                and not self._overloaded_asked:
+            self._overloaded_asked = True
+            GLib.idle_add(self.overloaded)
+
+    def overloaded(self):
+        """The noise reduction is late, and would take the process down: the
+        session again without it, the tablet's own noise reduction in its place."""
+        if self.feed and not self._light:
+            log("microphone: the noise reduction cannot keep up with this PC: the tablet's instead "
+                "(neural again after Plus One restarts)")
+            self._light = True
+            self.renew()
+        return False
 
     def ours(self, link):
         return link[0].startswith(MIC_NAME + ":")  # a program recording: a link from its ports
@@ -821,8 +1004,10 @@ class Microphone(AudioDevice):
 
     # -- the tablet's sound into the source ---------------------------------------
     def begin(self):
-        self.chain, self.noise = voice(self.app.settings.microphone_noise)
+        self.chain, self.noise = voice("light" if self._light else self.app.settings.microphone_noise)
         log(f"microphone: noise reduction {self.noise}")
+        if self.noise == "neural":
+            self._watch_underruns()
         # The tablet's libwebrtc takes the noise out only for "light": twice
         # (it and DeepFilterNet) took the voice's edges too.
         request = {"type": "microphone", "noise_reduction": self.noise == "light"}

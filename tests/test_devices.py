@@ -649,3 +649,163 @@ def test_the_tablets_speakers_stay_the_output_across_a_restart(tmp_path, monkeyp
     speakers.disable()
     speakers.enable()
     assert made == ["plusone_speakers"]  # not the output when it went: left alone
+
+
+def test_underruns_are_counted_within_their_window():
+    underruns = devices.Underruns(lines=3, window=10.0)
+    assert [underruns.note(t) for t in (0.0, 1.0)] == [False, False]
+    assert underruns.note(2.0)  # three within ten seconds
+    underruns.clear()
+    # Spread out, they never come to three in a window.
+    assert not any(underruns.note(t) for t in (100.0, 111.0, 122.0, 133.0))
+
+
+def test_a_noise_reduction_that_cannot_keep_up_gives_way_to_the_tablets(monkeypatch):
+    """DeepFilterNet's plugin panics (the process aborts, the webcam with it) once
+    it stays late: the microphone goes on with the tablet's noise reduction."""
+    requests = []
+    watching = []
+
+    class FakeFeed:
+        def __init__(self, request, *args):
+            requests.append(request)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+    monkeypatch.setattr(devices, "Feed", FakeFeed)
+    monkeypatch.setattr(devices, "watch_stderr", watching.append)
+    monkeypatch.setattr(devices, "voice", lambda wanted: ("volume", wanted))
+    monkeypatch.setattr(devices.GLib, "idle_add", lambda call: call())
+    app = FakeApp()
+    app.settings = types.SimpleNamespace(microphone_noise="neural")
+    mic = devices.Microphone(app)
+    mic.begin()
+    assert mic.noise == "neural" and len(watching) == 1
+    # A line that is not an underrun counts for nothing; so many that are, do.
+    for _ in range(devices.UNDERRUN_LINES * 2):
+        watching[0](b"some other line")
+    assert mic.noise == "neural"
+    for _ in range(devices.UNDERRUN_LINES):
+        watching[0](b"2026 | WARN | deep_filter_ladspa | Underrun detected (RTF: 1.2). Processing too slow!")
+    assert mic.noise == "light" and mic._light
+    assert [r["noise_reduction"] for r in requests] == [False, True]
+    # Light stays, and it is not watched again.
+    mic.end()
+    mic.begin()
+    assert mic.noise == "light" and len(watching) == 1
+
+
+def test_a_stderr_watcher_asked_for_again_is_not_added_again(monkeypatch):
+    monkeypatch.setattr(devices, "_stderr_tee", True)  # the process's stderr is not taken over here
+    monkeypatch.setattr(devices, "_stderr_watchers", [])
+    app = FakeApp()
+    app.settings = types.SimpleNamespace(microphone_noise="neural")
+    mic = devices.Microphone(app)
+    for _ in range(5):  # a session each time a program takes the microphone
+        mic._watch_underruns()
+    assert devices._stderr_watchers == [mic._stderr_line]
+
+
+def test_a_key_frame_request_goes_upstream_from_the_chains_sink():
+    """What the camera asks the tablet with when the picture is missing: the event
+    reaches what is upstream of the chain, as a GstForceKeyUnit with its headers."""
+    Gst = devices.Gst
+    Gst.init(None)
+    pipeline = Gst.Pipeline.new("t")
+    source = Gst.ElementFactory.make("appsrc", "s")
+    chain = Gst.parse_bin_from_description("identity", True)
+    sink = Gst.ElementFactory.make("fakesink", "k")
+    for element in (source, chain, sink):
+        pipeline.add(element)
+    assert source.link(chain) and chain.link(sink)
+    seen = []
+
+    def probe(pad, info):
+        event = info.get_event()
+        if event.type == Gst.EventType.CUSTOM_UPSTREAM:
+            seen.append(event.get_structure().get_name())
+            seen.append(event.get_structure().get_value("all-headers"))
+        return Gst.PadProbeReturn.OK
+    source.get_static_pad("src").add_probe(Gst.PadProbeType.EVENT_UPSTREAM, probe)
+    pipeline.set_state(Gst.State.PLAYING)  # pads take events only once active
+    pipeline.get_state(2 * Gst.SECOND)
+    camera = devices.Camera.__new__(devices.Camera)
+    camera._chain = chain
+    try:
+        camera._key_frame()
+    finally:
+        pipeline.set_state(Gst.State.NULL)
+    assert seen == ["GstForceKeyUnit", True]
+    camera._chain = None
+    camera._key_frame()  # no session: nothing
+
+
+def test_the_camera_asks_again_while_the_picture_is_missing(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(devices.time, "monotonic", lambda: now[0])
+    camera = devices.Camera.__new__(devices.Camera)
+    asked, said = [], []
+    monkeypatch.setattr(devices, "log", said.append)
+    camera._key_frame = lambda: asked.append(now[0])
+    camera._chain, camera._chain_at, camera._live_at = object(), 100.0, 0.0
+    camera._stalled_at, camera._asked_at, camera._stall_timer, camera._asks = None, 0.0, 1, 0
+    # The first second is the session's start: no asking yet.
+    now[0] = 100.6
+    assert camera._watch_picture() and not asked
+    # Past STALL_AFTER: asked at once; then each wait twice the one before (3 s, 6 s), to ASK_MOST: not more often.
+    for t in (101.2, 101.7, 102.5, 102.8, 103.3, 104.0, 105.7, 108.0, 111.8, 112.0, 118.0, 124.2):
+        now[0] = t
+        camera._watch_picture()
+    assert asked == [101.2, 105.7, 111.8, 118.0, 124.2]
+    assert any("no picture" in line for line in said)
+    # A picture comes: said once, no more asking, and the next stall starts again at the short wait.
+    camera._live_at = 124.3
+    now[0] = 124.5
+    camera._watch_picture()
+    assert any("picture is back after" in line for line in said) and camera._asks == 0
+    now[0] = 130.0
+    camera._live_at = 129.9
+    camera._watch_picture()
+    assert asked == [101.2, 105.7, 111.8, 118.0, 124.2]
+    # No session: the timer ends.
+    camera._chain = None
+    assert camera._watch_picture() is False and camera._stall_timer is None
+
+
+def test_a_stalled_picture_stays_on_screen_and_then_goes_black(monkeypatch):
+    """A session's stall is a frozen picture (as the display's), not a black one; black
+    after FREEZE_MAX seconds, and at once when there is no session."""
+    now = [100.0]
+    monkeypatch.setattr(devices.time, "monotonic", lambda: now[0])
+    pushed = []
+
+    class Writer:
+        def emit(self, name, buffer):
+            pushed.append(bytes(buffer.extract_dup(0, buffer.get_size()))[:2])
+    camera = devices.Camera.__new__(devices.Camera)
+    camera.frames = [Writer(), Writer()]
+    camera._black_frame = bytes((16, 128)) * 8
+    picture = devices.Gst.Buffer.new_wrapped(bytes((200, 99)) * 8)
+    camera._last, camera._live_at, camera.feed = picture, 100.0, object()
+    # Within LIVE_GAP: nothing written (the tablet's picture is coming).
+    now[0] = 100.3
+    camera._black()
+    assert pushed == []
+    # Stalled, in a session: the last picture, to both devices.
+    now[0] = 103.0
+    camera._black()
+    assert pushed == [bytes((200, 99))] * 2
+    # Past FREEZE_MAX: black, and the picture let go.
+    pushed.clear()
+    now[0] = 100.0 + devices.FREEZE_MAX + 1
+    camera._black()
+    assert pushed == [bytes((16, 128))] * 2 and camera._last is None
+    # No session: black at once, whatever was kept.
+    pushed.clear()
+    camera._last, camera.feed = picture, None
+    now[0] += 1
+    camera._black()
+    assert pushed == [bytes((16, 128))] * 2
