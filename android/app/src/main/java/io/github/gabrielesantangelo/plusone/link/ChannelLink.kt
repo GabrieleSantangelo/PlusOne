@@ -76,6 +76,7 @@ class ChannelLink(private val control: MessageChannel, pc: String, private val p
                 // The PC's ack, each few seconds while it streams: answered as it came, so that it knows
                 // the tablet is there (and looks for it again, by mDNS and Bluetooth LE, if it is not).
                 "ack" -> send(JSONObject().put("type", "ack").put("n", message.optInt("n")))
+                else -> onMessage?.invoke(message)
             }
         }
     }

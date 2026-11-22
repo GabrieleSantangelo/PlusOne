@@ -40,6 +40,11 @@ abstract class Link(val pc: String, val fingerprint: String) {
      * nothing comes for silentMs (the PC pings while it holds one). */
     abstract fun hold(silentMs: Int = LinkServer.SILENT_PC)
 
+    /** Set before hold(): each message the PC sends while it holds that is not
+     * the hold's own ("stop", "ack"), on the thread that holds (a keyframe
+     * request, say). It must not wait. */
+    @Volatile var onMessage: ((JSONObject) -> Unit)? = null
+
     /** From any thread: the link ends (whatever waits on it wakes). */
     abstract fun close()
 
@@ -61,7 +66,11 @@ class SocketLink(private val socket: Socket, private val wire: Wire, pc: String,
 
     override fun hold(silentMs: Int) {
         socket.soTimeout = silentMs
-        while (wire.receive().optString("type") != "stop") continue
+        while (true) {
+            val message = wire.receive()
+            if (message.optString("type") == "stop") return
+            onMessage?.invoke(message)
+        }
     }
 
     override fun close() {

@@ -70,4 +70,38 @@ class ChannelLinkTest {
         assertEquals(2, control.sent.size)
         assertTrue(control.ended)  // nothing more on it, read as the rest of that message
     }
+
+    /** The PC's messages as they come, then its end. */
+    private class Said(vararg messages: String) : MessageChannel {
+        private val queue = ArrayDeque(messages.toList())
+        val sent = mutableListOf<String>()
+        override val device = "fp"
+        override fun send(data: ByteArray, offset: Int, length: Int, timeoutMs: Int): Boolean {
+            sent += String(data, offset, length)
+            return true
+        }
+        override fun receive(buffer: ByteArray, timeoutMs: Int): Int {
+            val next = queue.removeFirstOrNull() ?: return 0
+            next.toByteArray().copyInto(buffer)
+            return next.length
+        }
+        override fun shutdown() {}
+    }
+
+    @Test
+    fun aHeldSessionPassesTheOtherMessagesToItsListener() {
+        val control = Said("""{"type":"keyframe"}""", """{"type":"ack","n":3}""", """{"type":"keyframe"}""", """{"type":"stop"}""")
+        val link = ChannelLink(control, "PC") { null }
+        val heard = mutableListOf<String>()
+        link.onMessage = { heard += it.optString("type") }
+        link.hold()
+        assertEquals(listOf("keyframe", "keyframe"), heard)  // stop and ack are the hold's own
+        assertEquals(listOf("""{"type":"ack","n":3}"""), control.sent)
+    }
+
+    @Test
+    fun aHeldSessionWithNoListenerIgnoresThem() {
+        val link = ChannelLink(Said("""{"type":"keyframe"}""", """{"type":"stop"}"""), "PC") { null }
+        link.hold()
+    }
 }

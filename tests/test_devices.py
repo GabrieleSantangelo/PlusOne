@@ -1,10 +1,12 @@
 """The tablet's camera and microphone as the PC's: who uses them, and the tablet asked only then."""
 import collections
+import json
 import threading
 import time
 import types
 
 import gi
+import pytest
 
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib  # noqa: E402
@@ -809,3 +811,200 @@ def test_a_stalled_picture_stays_on_screen_and_then_goes_black(monkeypatch):
     now[0] += 1
     camera._black()
     assert pushed == [bytes((16, 128))] * 2
+
+
+class FakeControl:
+    """The control channel of a channels.ChannelLink: what is sent, the app's replies, then
+    silence until the session is shut down."""
+
+    def __init__(self, *replies):
+        self.sent, self.replies, self.hung_up = [], [json.dumps(r).encode() for r in replies], threading.Event()
+        self.sock = types.SimpleNamespace(settimeout=lambda t: None, shutdown=lambda how: self.hung_up.set())
+
+    def send(self, data):
+        self.sent.append(json.loads(data))
+
+    def recv(self, timeout=None):
+        if self.replies:
+            return self.replies.pop(0)
+        return b"" if self.hung_up.wait(timeout) else None
+
+    def close(self):
+        pass
+
+
+class FakeConnection:
+    def __init__(self, camera_version):
+        self.features = {"camera": camera_version} if camera_version is not None else {}
+
+    def devices(self):
+        return [{"id": "other", "features": {"camera": 2}}, {"id": "a1b2" + "0" * 60, "features": self.features}]
+
+    def close(self):
+        pass
+
+
+def channel_link(camera_version, *replies):
+    return devices.channels.ChannelLink(FakeConnection(camera_version), "a1b2" + "0" * 60, "camera",
+                                        FakeControl(*replies))
+
+
+def test_the_camera_goes_over_the_link_for_a_tablet_that_has_it(monkeypatch):
+    monkeypatch.delenv("PLUSONE_CAMERA", raising=False)
+    assert devices.camera_over_link(channel_link(2)) and devices.camera_over_link(channel_link(3))
+    assert not devices.camera_over_link(channel_link(1))  # a tablet of before
+    assert not devices.camera_over_link(channel_link(None))  # it says nothing of the camera
+    assert not devices.camera_over_link(fake_link(FakeWire(None)))  # the link of before: no channels
+    broken = channel_link(2)
+    broken.connection.devices = lambda: (_ for _ in ()).throw(OSError("gone"))
+    assert not devices.camera_over_link(broken)
+
+
+def test_the_environment_chooses_the_cameras_transport(monkeypatch):
+    monkeypatch.setenv("PLUSONE_CAMERA", "webrtc")
+    assert not devices.camera_over_link(channel_link(2))
+    monkeypatch.setenv("PLUSONE_CAMERA", "link")
+    assert devices.camera_over_link(channel_link(1))
+    assert not devices.camera_over_link(fake_link(FakeWire(None)))  # no link to go over, whatever it says
+    monkeypatch.setattr(devices.channels, "plusone_link", None)  # no plusone_link on this PC
+    assert not devices.camera_over_link(channel_link(2))
+
+
+class FakeLinkReceiver(FakeReceiver):
+    def __init__(self):
+        super().__init__()
+        self.tablet = self.reply = None
+
+    def use_link(self, tablet):
+        self.tablet = tablet
+
+    def answer(self, reply):
+        self.reply = reply
+
+
+def test_the_feed_asks_for_the_camera_over_the_link_without_an_offer(monkeypatch):
+    monkeypatch.delenv("PLUSONE_CAMERA", raising=False)
+    tablet = channel_link(2, {"type": "camera-link", "codec": "h264", "width": 1280, "height": 720, "fps": 30})
+    monkeypatch.setattr(devices.channels, "connect", lambda app_id, kind: tablet)
+    said, ready, made, webrtc = [], [], [], []
+    monkeypatch.setattr(devices, "log", said.append)
+    feed = devices.Feed({"type": "camera", "width": 1280}, lambda: ([], "a1b2"),
+                        lambda: webrtc.append(FakeReceiver()) or webrtc[-1], lambda: ready.append(1),
+                        lambda reason: None, by_link=lambda use: made.append(FakeLinkReceiver()) or made[-1])
+    feed.start()
+    assert spin(lambda: ready)
+    use = tablet.control.sent[0]["use"]
+    assert tablet.control.sent == [{"type": "camera", "width": 1280, "use": use, "transport": "link"}]  # no sdp
+    assert webrtc == [] and len(made) == 1 and made[0].tablet is tablet
+    assert made[0].reply["type"] == "camera-link" and "camera: from the tablet, over the link" in said
+    feed.stop()
+    feed._thread.join(5)
+    assert made[0].closed
+
+
+def test_the_feed_keeps_webrtc_for_a_tablet_of_before(monkeypatch):
+    monkeypatch.delenv("PLUSONE_CAMERA", raising=False)
+    tablet = channel_link(1, {"type": "answer", "sdp": "v=0 answer"})
+    monkeypatch.setattr(devices.channels, "connect", lambda app_id, kind: tablet)
+    ready, made, webrtc = [], [], []
+    feed = devices.Feed({"type": "camera"}, lambda: ([], "a1b2"),
+                        lambda: webrtc.append(FakeReceiver()) or webrtc[-1], lambda: ready.append(1),
+                        lambda reason: None, by_link=lambda use: made.append(1))
+    feed.start()
+    assert spin(lambda: ready)
+    assert tablet.control.sent[0]["sdp"] == "v=0 offer" and "transport" not in tablet.control.sent[0]
+    assert made == [] and webrtc[0].answered == "v=0 answer"
+    feed.stop()
+    feed._thread.join(5)
+
+
+def test_a_link_that_cannot_be_served_falls_back_to_webrtc(monkeypatch):
+    monkeypatch.setenv("PLUSONE_CAMERA", "link")
+    tablet = channel_link(2, {"type": "answer", "sdp": "v=0 answer"})
+    monkeypatch.setattr(devices.channels, "connect", lambda app_id, kind: tablet)
+    said, ready, webrtc = [], [], []
+    monkeypatch.setattr(devices, "log", said.append)
+
+    def refused(use):
+        raise RuntimeError("no plus-one-link")
+    feed = devices.Feed({"type": "camera"}, lambda: ([], "a1b2"),
+                        lambda: webrtc.append(FakeReceiver()) or webrtc[-1], lambda: ready.append(1),
+                        lambda reason: None, by_link=refused)
+    feed.start()
+    assert spin(lambda: ready)
+    assert tablet.control.sent[0]["sdp"] == "v=0 offer" and any("not over the link" in line for line in said)
+    feed.stop()
+    feed._thread.join(5)
+
+
+def test_the_link_session_is_held_like_webrtcs_and_logs_its_counters(monkeypatch):
+    # packets = pieces received, lost = frames given up, nacks 0, key frames asked.
+    monkeypatch.setenv("PLUSONE_CAMERA", "link")
+    tablet = channel_link(2, {"type": "camera-link"})
+    monkeypatch.setattr(devices.channels, "connect", lambda app_id, kind: tablet)
+    said = []
+    monkeypatch.setattr(devices, "log", lambda *parts: said.append(" ".join(str(p) for p in parts)))
+    receiver = FakeLinkReceiver()
+    receiver.losses = lambda: (120, 2, 0, 3)
+    feed = devices.Feed({"type": "camera"}, lambda: ([], "a1b2"), FakeReceiver, lambda: None, lambda reason: None,
+                        by_link=lambda use: receiver)
+    feed.start()
+    assert spin(lambda: "camera: 120 packets, lost 2, asked again for 0, asked for 3 key frames" in said)
+    receiver.broken = "the media channel ended"  # a session that ends is made again
+    assert spin(lambda: any("the media channel ended" in str(line) for line in said))
+    feed.stop()
+    feed._thread.join(5)
+
+
+def test_the_camera_asks_for_the_key_frame_through_the_link_session():
+    camera = devices.Camera.__new__(devices.Camera)
+    asked = []
+    camera._chain = object()  # no GStreamer chain to push an event up
+    camera._link_session = types.SimpleNamespace(request_key_frame=lambda: asked.append(1))
+    camera._key_frame()
+    assert asked == [1]
+
+
+def test_the_cameras_decode_chain_is_the_one_for_both_transports():
+    camera = devices.Camera.__new__(devices.Camera)
+    camera.decoder, camera.out = "avdec_h264", "video/x-raw,format=YUY2"
+    assert camera._decode_tail() == ("h264parse ! avdec_h264 output-corrupt=false ! videoconvert "
+                                     "! videoscale add-borders=true ! videorate drop-only=true "
+                                     "! video/x-raw,format=YUY2 ! appsink name=decoded emit-signals=true "
+                                     "sync=false max-buffers=2 drop=true")
+    camera.decoder = "vah264dec"
+    assert "h264parse ! vah264dec ! videoconvert" in camera._decode_tail()
+
+
+def test_the_camera_serves_the_media_channel_once_and_stops_with_the_camera(monkeypatch):
+    started = []
+
+    class Media:
+        def __init__(self):
+            started.append(self)
+            self.closed = False
+
+        def start(self):
+            pass
+
+        def register(self, use, session):
+            pass
+
+        def forget(self, use, session):
+            pass
+
+        def close(self):
+            self.closed = True
+    monkeypatch.setattr(devices.camlink, "Media", Media)
+    camera = devices.Camera(FakeApp())
+    camera.decoder, camera.out, camera.feed = "avdec_h264", "video/x-raw,format=YUY2", object()
+    first = camera._by_link("ab12cd34")
+    second = camera._by_link("00000001")  # the session made again: the same service
+    assert len(started) == 1 and camera._link_session is second
+    first.close()
+    second.close()
+    camera.feed = None
+    with pytest.raises(RuntimeError):
+        camera._by_link("00000002")  # stopped meanwhile: nothing served again
+    camera.disable()
+    assert started[0].closed and camera._media is None

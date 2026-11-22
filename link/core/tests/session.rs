@@ -2000,3 +2000,62 @@ fn a_session_closed_as_its_carrier_goes_says_bye_over_its_reserve() {
     assert_eq!(told.recv_timeout(Duration::from_secs(2)).as_deref(), Ok("closed by the other side"));
     drop(filling.join().unwrap());
 }
+
+/// The camera's direction: the tablet (the side that listens, and answers the
+/// hello) opens a Video channel toward the PC, which serves it, and sends a
+/// frame's pieces in groups; they go on QUIC streams (the tablet's controller
+/// holds the rate), and the PC's end sees each message as it was written.
+#[test]
+fn the_tablet_sends_video_in_groups_to_the_pc_by_quic() {
+    let (pc_id, pc_fp) = identity();
+    let (tablet_id, tablet_fp) = identity();
+    let tablet = Node::new("tablet", &tablet_id, trusting(&pc_fp)).unwrap();
+    let pc = Node::new("pc", &pc_id, trusting(&tablet_fp)).unwrap();
+    let (heard, pieces) = mpsc::channel();
+    pc.serve("camera-media", 1, move |incoming| {
+        let mut buf = vec![0u8; 2048];
+        while let Ok(Some(n)) = incoming.channel.recv(&mut buf, Some(Duration::from_secs(2))) {
+            if n == 0 {
+                break;
+            }
+            let _ = heard.send((u32::from_be_bytes(buf[..4].try_into().unwrap()),
+                                u16::from_be_bytes(buf[4..6].try_into().unwrap()), n));
+        }
+    });
+    let address = tablet.listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    tablet.listen_quic("127.0.0.1:0".parse().unwrap()).unwrap();
+    pc.upgrade_to_quic(true);
+    let session_of_pc = pc.connect(address, Duration::from_secs(2)).unwrap();
+    until("on QUIC", || session_of_pc.by_quic());
+    until("datagrams proven", || session_of_pc.rtt().is_some());
+    // The tablet's own end of the session, whichever side dialled.
+    let session = loop {
+        if let Some(session) = tablet.session(&pc_fp) {
+            break session;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    until("the tablet's QUIC", || session.by_quic());
+    let video = session.open("camera-media", "ab12cd34", Class::Video).unwrap();
+    for frame in 0..30u32 {
+        for piece in 0..10u16 {
+            let mut data = vec![0u8; 1000];
+            data[..4].copy_from_slice(&frame.to_be_bytes());
+            data[4..6].copy_from_slice(&piece.to_be_bytes());
+            video.send_in_group(frame, frame == 0, piece == 9, &data).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    drop(video);
+    let got: Vec<(u32, u16, usize)> = pieces.try_iter().collect();
+    assert!(got.len() >= 295, "{} of 300 came", got.len());
+    assert!(got.iter().all(|(_, _, n)| *n == 1000), "a message not as it was written");
+    for frame in 0..30u32 {
+        let in_frame: Vec<u16> = got.iter().filter(|(f, _, _)| *f == frame).map(|(_, p, _)| *p).collect();
+        assert!(in_frame.windows(2).all(|w| w[0] < w[1]), "frame {frame}: {in_frame:?}");
+    }
+    let stats = session.group_stats().expect("a QUIC path");
+    assert_eq!((stats.groups, stats.late, stats.dropped), (30, 0, 0), "{stats}");
+    assert!(stats.stream_bytes >= 300 * 1000, "{stats}");
+}

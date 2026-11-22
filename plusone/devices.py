@@ -4,7 +4,8 @@ microphone", a virtual PipeWire source Plus One feeds) and an output
 ("Tablet speakers", a virtual sink Plus One plays from), each switched on in
 the window. Nothing goes over the network until a program on the PC uses one:
 then the tablet in use is asked for it, over WebRTC (rtc.py) for the camera
-and the microphone, as plain PCM (pcm.py) for the speakers, and lets go of it
+(over the link's own video channel, camlink.py, when the tablet has it) and
+the microphone, as plain PCM (pcm.py) for the speakers, and lets go of it
 when the program does.
 """
 import collections
@@ -29,7 +30,7 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst  # noqa: E402
 
-from . import link, log, once  # noqa: E402
+from . import camlink, link, log, once  # noqa: E402
 from .link import channels  # noqa: E402
 
 CAMERA_LABEL = "Plus One tablet camera"  # data/plus-one-camera-options.conf
@@ -225,19 +226,43 @@ def webrtc():
     return rtc if Gst.ElementFactory.find("webrtcbin") and Gst.ElementFactory.find("nicesrc") else None
 
 
+def camera_over_link(tablet):
+    """Whether the camera goes over the link's video channel (camlink.py,
+    docs/CAMERA-LINK.md) with this tablet (a channels.ChannelLink): when it
+    advertises "camera" at version 2 or more; PLUSONE_CAMERA=webrtc or =link
+    says otherwise. WebRTC where there is no link (plusone_link missing, or
+    the link of before)."""
+    mode = os.environ.get("PLUSONE_CAMERA", "")
+    if mode == "webrtc" or channels.plusone_link is None or not isinstance(tablet, channels.ChannelLink):
+        return False
+    if mode == "link":
+        return True
+    try:
+        found = next((d for d in tablet.connection.devices() if d["id"] == tablet.device), {})
+    except Exception as e:  # noqa: BLE001 - not told: WebRTC, which every tablet has
+        log("camera: the tablet's features are not known:", repr(e))
+        return False
+    features = found.get("features")
+    version = features.get("camera") if isinstance(features, dict) else None
+    return type(version) is int and version >= 2
+
+
 class Feed:
     """One device's session with the tablet in use, on a thread of its own
     while wanted, made again when it drops: receiver() makes the device's
     rtc.Receiver (or pcm.PcmSender), whose offer goes over the paired link
     with the request; on_ready() once the app answered; on_problem(reason:
-    "off", "permission", "background", "unavailable", "away")."""
+    "off", "permission", "background", "unavailable", "away"). by_link(use)
+    makes the camera's session over the link instead (camlink.LinkReceiver),
+    when camera_over_link() says so: no offer, the app answers "camera-link"."""
 
-    def __init__(self, request, where, receiver, on_ready, on_problem):
+    def __init__(self, request, where, receiver, on_ready, on_problem, by_link=None):
         # One use (a program took the device): what the tablet's Stop holds
         # until the next (CaptureHandler.kt), whatever the requests again.
         self.request = dict(request, use=secrets.token_hex(4))
         self.where = where  # () -> (addresses, app id) of the tablet in use, or None
         self.receiver, self.on_ready, self.on_problem = receiver, on_ready, on_problem
+        self.by_link = by_link
         self._wanted = threading.Event()
         self._unwanted = threading.Event()  # its opposite, to wait on
         self._link = None
@@ -285,16 +310,28 @@ class Feed:
                 tablet = self._link = link.connect(where[0], where[1])
             if not self._wanted.is_set():
                 return None  # stopped while it connected: stop() had no link to close
-            receiver = self.receiver()
+            receiver = self._by_link(tablet)
+            over_link = receiver is not None
+            if not over_link:
+                receiver = self.receiver()
             if hasattr(receiver, "peer"):
                 receiver.peer = tablet.peer  # where pcm.PcmSender sends: the paired app's address
             if isinstance(tablet, channels.ChannelLink) and hasattr(receiver, "use_link"):
                 receiver.use_link(tablet)  # its packets on the link's channels too
-            reply = tablet.request(dict(self.request, sdp=receiver.offer()))
-            if reply.get("type") != "answer":
-                raise ValueError(f"the app answered {reply.get('type')!r}")
-            receiver.answer(str(reply.get("sdp", "")))
-            log(f"{kind}: to the tablet, as it is" if kind == "speakers" else f"{kind}: from the tablet, over WebRTC")
+            if over_link:
+                # No offer: the app opens the media channel (to receiver, by this use) and answers.
+                reply = tablet.request(dict(self.request, transport="link"))
+                if reply.get("type") != "camera-link":
+                    raise ValueError(f"the app answered {reply.get('type')!r}")
+                receiver.answer(reply)
+                log(f"{kind}: from the tablet, over the link")
+            else:
+                reply = tablet.request(dict(self.request, sdp=receiver.offer()))
+                if reply.get("type") != "answer":
+                    raise ValueError(f"the app answered {reply.get('type')!r}")
+                receiver.answer(str(reply.get("sdp", "")))
+                log(f"{kind}: to the tablet, as it is" if kind == "speakers"
+                    else f"{kind}: from the tablet, over WebRTC")
             self.on_ready()
             self._hold(kind, tablet, receiver)
             return None
@@ -324,6 +361,17 @@ class Feed:
             if tablet is not None:
                 tablet.close()
             self._link = None
+
+    def _by_link(self, tablet):
+        """The session over the link if this one goes that way, else None (WebRTC,
+        also when the link's media channel cannot be served)."""
+        if self.by_link is None or not camera_over_link(tablet):
+            return None
+        try:
+            return self.by_link(self.request["use"])
+        except Exception as e:  # noqa: BLE001 - WebRTC is there to fall back on
+            log(f"{self.request['type']}: not over the link ({e!r}), over WebRTC")
+            return None
 
     def _hold(self, kind, tablet, receiver):
         """While wanted, the link up (link.hold) and the media flowing: the
@@ -574,6 +622,8 @@ class Camera(Device):
     written again by a timer when no picture comes: 30 times a second while
     a program has the device open, once a second otherwise (a full-rate
     black generator cost 6-12% of a core, idle)."""
+    _media = None  # camlink.Media: the tablet's video channels, served while the camera is on
+    _link_session = None  # the session over the link, which asks for the key frame instead of the chain
 
     def __init__(self, app):
         super().__init__(app, "camera")
@@ -673,8 +723,11 @@ class Camera(Device):
 
     def disable(self):
         self.stop_feed()
-        self._chain = None
+        self._chain = self._link_session = None
         self._last = None
+        if self._media is not None:
+            self._media.close()
+            self._media = None
         if self._black_timer:
             GLib.source_remove(self._black_timer)
         self._black_timer = self._fast = None
@@ -700,14 +753,14 @@ class Camera(Device):
         width, height, bitrate = QUALITIES.get(settings.camera_quality, QUALITIES["720p"])
         request = {"type": "camera", "facing": settings.camera_facing, "width": width, "height": height,
                    "fps": FPS, "bitrate": bitrate}
-        self.feed = Feed(request, self.where, self._receiver, self._ready, self._problem)
+        self.feed = Feed(request, self.where, self._receiver, self._ready, self._problem, by_link=self._by_link)
         self.feed.start()
 
     def end(self):
         self.stop_feed()
         self._live_at = 0.0  # black at the next tick, not half a second later
         self._last = None
-        self._chain = None
+        self._chain = self._link_session = None
         self._stalled_at = None
         self._asks = 0
         if self.restart_when_idle:
@@ -715,19 +768,41 @@ class Camera(Device):
 
     def _receiver(self):
         """The tablet's video, decoded at the device's size and format, into the writers."""
+        self._link_session = None  # (one of a session before, over the link, is not this one's)
         return self.rtc.Receiver("video", self._on_pad)
+
+    def _by_link(self, use):
+        """The tablet's video over the link: a session whose frames are decoded as
+        WebRTC's are. The channel it opens is served for as long as the camera is on."""
+        if not self.feed:
+            raise RuntimeError("the camera is off")  # stopped meanwhile: no channels served again
+        if self._media is None:
+            media = camlink.Media()
+            media.start()
+            self._media = media
+        self._link_session = camlink.LinkReceiver(self._media, use, self._decode_tail(rotate=True), self._new_chain)
+        return self._link_session
+
+    def _decode_tail(self, rotate=False):
+        """From the access units to the writers' format: the end of both chains. rotate: a
+        videoflip after the decoder, for the tablet's own rotation (the link's frames
+        come as the sensor gave them; WebRTC's are upright)."""
+        decoder = f"{self.decoder} output-corrupt=false" if self.decoder == "avdec_h264" else self.decoder
+        flip = " ! videoflip name=rotate method=none" if rotate else ""
+        return (f"h264parse ! {decoder}{flip} ! videoconvert ! videoscale add-borders=true ! videorate drop-only=true "
+                f"! {self.out} ! appsink name=decoded emit-signals=true sync=false max-buffers=2 drop=true")
 
     def _on_pad(self, receiver, pad):
         # Nothing before a key frame, a new one asked for (PLI) after a loss,
         # and no frame the decoder knows to be broken. videorate only drops
         # (the tablet sending more than 30): holding each frame until the
         # next, to repeat it should none come, was a frame (33 ms) late.
-        decoder = f"{self.decoder} output-corrupt=false" if self.decoder == "avdec_h264" else self.decoder
-        chain = self.rtc.link(receiver.pipeline, pad, f"rtph264depay wait-for-keyframe=true request-keyframe=true "
-                                                      f"! h264parse ! {decoder} ! videoconvert "
-                                                      f"! videoscale add-borders=true ! videorate drop-only=true "
-                                                      f"! {self.out} ! appsink name=decoded emit-signals=true "
-                                                      f"sync=false max-buffers=2 drop=true")
+        self._new_chain(self.rtc.link(receiver.pipeline, pad, f"rtph264depay wait-for-keyframe=true "
+                                                              f"request-keyframe=true ! {self._decode_tail()}"))
+
+    def _new_chain(self, chain):
+        """The session's receiving chain is up: its pictures to the writers, and the
+        picture watched."""
         chain.get_by_name("decoded").connect("new-sample", self._decoded_frame)
         self._chain, self._chain_at, self._stalled_at = chain, time.monotonic(), None
         if self._stall_timer is None:
@@ -756,8 +831,12 @@ class Camera(Device):
         return True
 
     def _key_frame(self):
-        """A key frame from the tablet: upstream from the chain's sink, as the depayloader
+        """A key frame from the tablet: over the link, its session asks on the control
+        channel; with WebRTC, upstream from the chain's sink, as the depayloader
         does after a loss (webrtcbin sends the PLI)."""
+        if self._link_session is not None:
+            self._link_session.request_key_frame()
+            return
         pad = self._chain.get_static_pad("sink") if self._chain else None
         if pad is not None:
             event = Gst.Event.new_custom(Gst.EventType.CUSTOM_UPSTREAM, force_key_unit())

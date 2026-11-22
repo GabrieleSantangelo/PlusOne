@@ -120,7 +120,7 @@ class CompanionService : Service(), LinkServer.Host {
             return
         }
         link = core
-        core.onEvent = { LinkStatus.event(it); ble?.event(it) }
+        core.onEvent = { LinkStatus.event(it); ble?.event(it); io.github.gabrielesantangelo.plusone.link.Budgets.event(it) }
         LinkStatus.listen(pathChanged)
         core.setPaired(io.github.gabrielesantangelo.plusone.link.Paired.all(this).keys)
         PcOptions.adoptPaired(this, io.github.gabrielesantangelo.plusone.link.Paired.all(this).keys)
