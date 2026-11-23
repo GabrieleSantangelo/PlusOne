@@ -46,7 +46,7 @@ class DisplayInput(private val view: View, private val session: () -> DisplaySes
     }
 
     private fun touch(e: MotionEvent) {
-        if (session()?.viewOnly == true) return  // the PC's screen to look at: nothing is sent to it
+        if (session()?.sendsInput() == false) return  // a mirror to move and zoom (or not allowed): nothing goes to the PC
         val action = e.actionMasked
         val ending = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
         val samples = ArrayList<ByteArray>()
@@ -69,7 +69,7 @@ class DisplayInput(private val view: View, private val session: () -> DisplaySes
     }
 
     private fun hover(e: MotionEvent): Boolean {
-        if (session()?.viewOnly == true) return true  // the PC's screen to look at
+        if (session()?.sendsInput() == false) return true  // a mirror to move and zoom
         if (!isPen(e, 0)) return false
         penSeenAt = SystemClock.uptimeMillis()
         val leaving = e.actionMasked == MotionEvent.ACTION_HOVER_EXIT

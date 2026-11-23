@@ -7,7 +7,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from . import __version__, link, log, once, pen, presence, wifi  # noqa: E402
 from .app import APP_ID, IN_FLATPAK, set_shell_extension, shell_extension_state  # noqa: E402
@@ -396,6 +396,12 @@ class Window(Adw.ApplicationWindow):
                                           "it. GNOME's screen sharing indicator shows while it does"))
         mirror.connect("notify::active", lambda row, _p: self.app.set_allow_mirror(row.get_active()))
         group.add(mirror)
+        control = Adw.SwitchRow(title=_("…and let it use it"), active=self.settings.mirror_control,
+                                subtitle=_("Touch and the pen from the tablet work on this screen, as on a "
+                                           "touchpad. Whoever holds the tablet can then use this PC"))
+        control.connect("notify::active", lambda row, _p: self.app.set_mirror_control(row.get_active()))
+        mirror.bind_property("active", control, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+        group.add(control)
         page.add(group)
         group = Adw.PreferencesGroup()
         # The Wi-Fi's power saving, off: the tablet's packets no longer wait

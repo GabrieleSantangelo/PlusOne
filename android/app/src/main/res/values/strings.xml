@@ -189,6 +189,9 @@
     <string name="mirror_other">This tablet is not the one in use on the PC</string>
     <string name="mirror_unavailable">The PC has no screen to show now</string>
     <string name="mirror_no_answer">The PC did not answer</string>
+    <string name="mirror_mode_zoom">Move &amp; zoom</string>
+    <string name="mirror_mode_touch">Touch</string>
+    <string name="mirror_fit">Fit</string>
     <string name="via">via %1$s</string>
     <string name="switch_lost">The %1$s connection was lost: your desktop comes back as soon as there is another way</string>
     <string name="switch_waiting">Looking for another way to your PC…</string>

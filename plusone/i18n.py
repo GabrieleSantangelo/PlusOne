@@ -141,6 +141,9 @@ _IT = {
     "The tablet is showing this screen": "Il tablet sta mostrando questo schermo",
     "Nothing on it can be touched from the tablet.": "Dal tablet non si può toccare nulla.",
     "Showing this screen": "Mostro questo schermo",
+    "…and let it use it": "…e lascia che lo usi",
+    "Touch and the pen from the tablet work on this screen, as on a touchpad. Whoever holds the tablet can then use this PC":
+        "Tocco e penna dal tablet funzionano su questo schermo, come su un touchpad. Chi tiene il tablet può allora usare questo PC",
     "Showing this screen on the tablet": "Questo schermo è mostrato sul tablet",
     "Let the tablet show this screen": "Lascia che il tablet mostri questo schermo",
     "From the tablet you take away: it asks, and shows what is on this PC's main screen. Only to look at: nothing can be touched from it. GNOME's screen sharing indicator shows while it does":

@@ -33,6 +33,16 @@ except ImportError:  # a Plus One without the link (docs/LINK.md): the link of b
 
 VIDEO, KEYFRAME, PING, PONG, STATS, INPUT = 1, 2, 3, 4, 5, 6
 MIRROR_FPS = 30  # the PC's screen to look at: no more than this a second (power, and the Wi-Fi)
+MIRROR_MAX = 3840  # the longest side of its picture, in pixels: the monitor's own up to this (the tablet zooms into it)
+MIRROR_KBPS = 8000  # the presets' bitrate for 1920x1200 is at most this for a screen that mostly stands still
+
+
+def mirror_size(logical, most=MIRROR_MAX):
+    """The monitor's picture as it is sent: its own proportions, never larger than it is, at most `most` on its
+    longest side, both sides even."""
+    width, height = logical
+    shrink = min(1.0, most / max(width, height))
+    return max(2, round(width * shrink / 2) * 2), max(2, round(height * shrink / 2) * 2)
 VIDEO_HEADER = struct.Struct("!BBIHHq")  # kind, flags, frame, index, count, captured
 # H.264 per packet: with the header, nonce and tag, one Ethernet frame.
 PAYLOAD = 1472 - VIDEO_HEADER.size - NONCE.size - TAG
@@ -216,9 +226,9 @@ class Input:
     - three swiped: up the overview, down out of it, sideways another
       workspace."""
 
-    def __init__(self, monitor, size, make_pen, clock=time.monotonic):
+    def __init__(self, monitor, size, make_pen, clock=time.monotonic, scale=None):
         self.monitor, self.size, self.make_pen, self.clock = monitor, size, make_pen, clock
-        self.scale = scale_for(size)  # the monitor's pixels per desktop pixel
+        self.scale = scale or scale_for(size)  # the monitor's pixels per desktop pixel
         self.pen = None       # the pen's device once made (prepare()); False: none to be had
         self.pen_last = None  # the last report, while the pen is in range
         # The pen made on a thread of its own, closed on the listening one:
@@ -1609,9 +1619,11 @@ class AppDisplay:
     loop: on_started((width, height, fps), tablet's screen),
     on_ended(error or None, started), on_paused(paused)."""
     patient = True  # (see __init__)
+    mirror = mirror_control = False  # (see __init__)
 
     def __init__(self, targets, app_id, mode, bitrate, encoder, touch=True, test=False, preview=False,
-                 on_started=None, on_ended=None, on_paused=None, find=None, patient=True, mirror=False):
+                 on_started=None, on_ended=None, on_paused=None, find=None, patient=True, mirror=False,
+                 mirror_control=False):
         """find(): where the app is now (asked again while it is looked for). patient: it is looked for SEARCH_FOR
         seconds (LOOK without the daemon); not: one try (the engine, looking for a tablet lost for a long while,
         tries again by itself, slowly: engine.reconnect_after)."""
@@ -1622,8 +1634,11 @@ class AppDisplay:
         # The PC's own screen to look at (the tablet asked, docs/MIRROR.md): nothing to touch, no monitor of ours,
         # and a calmer rate (MIRROR_FPS): it is read, not worked on.
         self.mirror = mirror
+        self.mirror_control = mirror and mirror_control  # touch and pen too: the user allowed it (Settings)
+        self.connector = None
+        self.logical = self.stream_size = None  # the monitor's size, and its picture's (_prepare_mirror)
         if mirror:
-            self.touch = False
+            self.touch = self.mirror_control
             self.mode = (self.mode[0], self.mode[1], min(self.mode[2], MIRROR_FPS))
         self.preview = preview
         self.on_started = on_started or (lambda mode, screen: None)
@@ -1640,6 +1655,15 @@ class AppDisplay:
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
+
+    def _prepare_mirror(self):
+        """The monitor to show and how large its picture is (the link's thread; it is told to the tablet)."""
+        from .display import real_monitor
+        found = real_monitor()
+        if found is None:
+            raise RuntimeError("no screen to show")
+        self.connector, self.logical = found
+        self.stream_size = mirror_size(self.logical)
 
     def gate(self, closed, active=True):
         """On the main loop: seat.py's say (AppStreamer.gate), now and for
@@ -1692,7 +1716,10 @@ class AppDisplay:
             offered = media.offered_codecs(self.encoder)
             request = {"type": "display", "codecs": offered}
             if self.mirror:
-                request["mirror"] = True
+                self._prepare_mirror()
+                # The picture's size (the tablet letterboxes and zooms by it) and whether touch is let through.
+                request.update(mirror=True, stream_width=self.stream_size[0], stream_height=self.stream_size[1],
+                               control=self.mirror_control)
             packets.control.send(json.dumps(request).encode())
             answer = packets.control.recv(timeout=10)
             reply = json.loads(answer) if answer else {}
@@ -1734,6 +1761,8 @@ class AppDisplay:
             if over_link is not None:
                 self._run_over_the_link(*over_link)
                 return
+            if self.mirror:
+                raise RuntimeError("the screen is shown over the link only")
             self.link = self._connect()
             if self._stopped.is_set():
                 return
@@ -1818,7 +1847,9 @@ class AppDisplay:
         log(f"app display: over the link, {self.codec}, {self.tablet_size[0]}x{self.tablet_size[1]}"
             f" at {float(reply.get('refresh', 0)):.0f} Hz")
         width, height, fps = self.mode
-        if (width, height) not in sizes(self.tablet_size):
+        if self.mirror:
+            width, height = self.stream_size  # the monitor's own proportions, not the tablet's
+        elif (width, height) not in sizes(self.tablet_size):
             width, height = auto_size(self.tablet_size)
         self.mode = (width, height, fps)
         GLib.idle_add(once(self._open))
@@ -1863,9 +1894,10 @@ class AppDisplay:
             self._stream("test")
             return
         if self.mirror:
-            from .display import MirrorMonitor
-            self.monitor = MirrorMonitor(on_ready=self._stream,
-                                         on_closed=lambda: self._ended(RuntimeError("the screen sharing was stopped")))
+            from .display import ControlledMirror, MirrorMonitor
+            kind = ControlledMirror if self.mirror_control else MirrorMonitor
+            self.monitor = kind(on_ready=self._stream, connector=self.connector,
+                                on_closed=lambda: self._ended(RuntimeError("the screen sharing was stopped")))
         else:
             from .display import VirtualMonitor
             self.monitor = VirtualMonitor(on_ready=self._stream,
@@ -1880,12 +1912,16 @@ class AppDisplay:
             return
         width, height, fps = self.mode
         touch = None
-        if self.touch and not self.mirror and self.monitor is not None:
+        if self.touch and self.monitor is not None:
             monitor = self.monitor
-            touch = Input(monitor, (width, height), lambda: pen.for_monitor(monitor, (width, height)))
+            if self.mirror:  # in the monitor's own pixels, one for one (not a virtual monitor's HiDPI)
+                touch = Input(monitor, self.logical, lambda: pen.for_monitor(monitor, self.logical), scale=1)
+            else:
+                touch = Input(monitor, (width, height), lambda: pen.for_monitor(monitor, (width, height)))
         try:
             self.streamer = AppStreamer(source, self.channel, width, height, fps,
-                                        bitrate_for(self.bitrate, (width, height)), self.encoder,
+                                        bitrate_for(min(self.bitrate, MIRROR_KBPS) if self.mirror else self.bitrate,
+                                                    (width, height)), self.encoder,
                                         on_stats=self._stats,
                                         input=touch, codec=self.codec,
                                         on_visible=lambda shown: GLib.idle_add(once(self.on_paused, not shown)),

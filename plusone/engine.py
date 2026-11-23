@@ -57,6 +57,8 @@ class Settings:
     # The tablet may ask to look at this PC's screen (docs/MIRROR.md). Off until the user says so here: it
     # shows what is on the PC to whoever holds the tablet.
     allow_mirror: bool = False
+    # And to use it from there (touch and the pen onto this PC's screen): a second say, off too.
+    mirror_control: bool = False
 
 
 class State:
@@ -280,7 +282,8 @@ class Controller:
         self.app_display = AppDisplay(targets, tablet.app_id, mode, s.bitrate, self.encoder, touch=s.touch,
                                       test=s.test_pattern, on_started=started, on_ended=ended, on_paused=paused,
                                       find=lambda: self.tablets.targets(tablet),
-                                      patient=not self._lost or self._reconnects <= 1, mirror=self.mirroring)
+                                      patient=not self._lost or self._reconnects <= 1, mirror=self.mirroring,
+                                      mirror_control=s.mirror_control)
         self.app_display.gate(*self.gated)
         self.app_display.start()
 

@@ -190,6 +190,9 @@
     <string name="mirror_other">Questo tablet non è quello in uso sul PC</string>
     <string name="mirror_unavailable">Il PC non ha uno schermo da mostrare ora</string>
     <string name="mirror_no_answer">Il PC non ha risposto</string>
+    <string name="mirror_mode_zoom">Sposta e zoom</string>
+    <string name="mirror_mode_touch">Tocca</string>
+    <string name="mirror_fit">Intero</string>
     <string name="via">via %1$s</string>
     <string name="switch_lost">Collegamento via %1$s perso: il desktop torna appena c\'è un\'altra via</string>
     <string name="switch_waiting">Cerco un\'altra via verso il PC…</string>

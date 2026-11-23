@@ -30,7 +30,7 @@ def virtual_monitor_edid():
 
 
 def real_monitor():
-    """(connector, (width, height)) of the PC's main screen as it is now (the primary monitor that is not a
+    """(connector, (width, height) in logical pixels) of the PC's main screen as it is now (the primary monitor that is not a
     virtual one: the tablet's own, if it is the primary, is no use to look at it), or None."""
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     _serial, monitors, logical, _props = bus.call_sync(
@@ -42,10 +42,14 @@ def real_monitor():
             if mode_props.get("is-current"):
                 sizes[spec[0]] = (width, height)
     ordered = sorted(logical, key=lambda entry: not entry[4])  # the primary first
-    for _x, _y, _scale, _transform, _primary, specs, _lprops in ordered:
+    for _x, _y, scale, transform, _primary, specs, _lprops in ordered:
         for spec in specs:
             if not spec[0].startswith("Meta-") and spec[0] in sizes:
-                return spec[0], sizes[spec[0]]
+                width, height = sizes[spec[0]]
+                if transform % 2:  # turned a quarter: the monitor is as tall as it is wide
+                    width, height = height, width
+                # The logical size: what the monitor's stream is as big as, and what input is told in.
+                return spec[0], (round(width / (scale or 1)), round(height / (scale or 1)))
     return None
 
 
@@ -142,11 +146,7 @@ class VirtualMonitor:
                                 GLib.Variant("(a{sv})", ({"remote-desktop-session-id":
                                                           GLib.Variant("s", session_id)},)),
                                 "(o)").unpack()[0]
-        # cursor-mode 1 = embedded: the tablet has no cursor of its own.
-        self.stream = self._call(SC_NAME, sc_session, SC_NAME + ".Session", "RecordVirtual",
-                                 GLib.Variant("(a{sv})", ({"cursor-mode": GLib.Variant("u", 1),
-                                                           "is-platform": GLib.Variant("b", True)},)),
-                                 "(o)").unpack()[0]
+        self.stream = self._record(sc_session)
         self._sub = self.bus.signal_subscribe(SC_NAME, SC_NAME + ".Stream", "PipeWireStreamAdded",
                                               self.stream, None, Gio.DBusSignalFlags.NONE,
                                               self._stream_added)
@@ -155,6 +155,14 @@ class VirtualMonitor:
                                                      self._closed)
         self._call(RD_NAME, self.rd_session, RD_NAME + ".Session", "Start")
         log("virtual monitor session started")
+
+    def _record(self, sc_session):
+        """The stream of what is shown to the tablet: a virtual monitor (here), a real one (ControlledMirror)."""
+        # cursor-mode 1 = embedded: the tablet has no cursor of its own.
+        return self._call(SC_NAME, sc_session, SC_NAME + ".Session", "RecordVirtual",
+                          GLib.Variant("(a{sv})", ({"cursor-mode": GLib.Variant("u", 1),
+                                                    "is-platform": GLib.Variant("b", True)},)),
+                          "(o)").unpack()[0]
 
     def _closed(self, *_args):
         if self._closed_sub is None:
@@ -255,3 +263,24 @@ def set_virtual_monitor_scale(scale):
                   None, Gio.DBusCallFlags.NONE, -1, None)
     log(f"display: the tablet's monitor at scale {scale}")
     return True
+
+
+class ControlledMirror(VirtualMonitor):
+    """The PC's real screen, to look at and to use from the tablet (docs/MIRROR.md): a RemoteDesktop session
+    with the ScreenCast one of its monitor, like the virtual monitor's, so touch, pointer and pen reach the
+    PC. Made only when the user allowed the tablet to use the screen (Settings.mirror_control)."""
+
+    def __init__(self, on_ready, on_closed=None, connector=None):
+        super().__init__(on_ready, on_closed)
+        self.connector = connector
+
+    def _record(self, sc_session):
+        if self.connector is None:
+            found = real_monitor()
+            if found is None:
+                raise GLib.Error("no screen to show")
+            self.connector = found[0]
+        log("mirror: recording", self.connector, "with control")
+        return self._call(SC_NAME, sc_session, SC_NAME + ".Session", "RecordMonitor",
+                          GLib.Variant("(sa{sv})", (self.connector, {"cursor-mode": GLib.Variant("u", 1)})),
+                          "(o)").unpack()[0]

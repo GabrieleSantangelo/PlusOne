@@ -32,8 +32,19 @@ import io.github.gabrielesantangelo.plusone.link.Packets
  * "rendered" times only gave back the time it was released with.)
  */
 class DisplaySession(private val packets: Packets, private val hevc: Boolean = false,
-                     /** The PC's own screen to look at (the tablet asked, MirrorAsk): nothing touched here goes to it. */
-                     val viewOnly: Boolean = false) {
+                     /** The PC's own screen (the tablet asked, MirrorAsk), not a second one: shown whole, to zoom into. */
+                     val mirror: Boolean = false,
+                     /** Of a mirror: whether the PC lets touch and the pen through (its user allowed it). */
+                     val control: Boolean = false,
+                     /** Of a mirror: the proportions of its picture (the monitor's own), else null: the tablet's. */
+                     val aspect: Float? = null) {
+    /** Of a mirror: the user chose to touch (the overlay's switch), not to move and zoom. */
+    @Volatile var touching = false
+
+    /** Whether what is touched here goes to the PC: a second screen always; a mirror only where the PC lets it, and
+     * while the overlay is on "touch". */
+    fun sendsInput(): Boolean = !mirror || (control && touching)
+
     private val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
     /** The PC's id over the link's core (its path is LinkStatus's); null over the link of before. */
     val device: String? = (packets as? io.github.gabrielesantangelo.plusone.link.LinkPackets)?.device

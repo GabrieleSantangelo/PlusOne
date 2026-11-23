@@ -754,6 +754,14 @@ class PlusOneApp(Adw.Application):
         for listener in list(self.listeners):
             listener()
 
+    def set_mirror_control(self, allowed):
+        if allowed == self.settings.mirror_control:
+            return
+        self.settings.mirror_control = allowed
+        save_settings(self.settings)
+        for listener in list(self.listeners):
+            listener()
+
     def can_restart_link(self):
         """Whether plus-one-link is a service of this user's (not in the Flatpak, which has none)."""
         return not IN_FLATPAK and shutil.which("systemctl") is not None

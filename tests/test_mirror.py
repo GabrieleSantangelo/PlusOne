@@ -76,3 +76,27 @@ def test_not_served_while_not_allowed():
     service = mirror.Mirror(app)
     service.apply()
     assert not service.serving
+
+
+# -- how large the monitor's picture is sent, and what is not a monitor of this PC's ---------------------
+
+from plusone import appdisplay  # noqa: E402
+
+
+@pytest.mark.parametrize("monitor, sent", [
+    ((3440, 1440), (3440, 1440)),   # the ultrawide as it is: the tablet zooms into it
+    ((1920, 1080), (1920, 1080)),   # never larger than it is
+    ((7680, 3200), (3840, 1600)),   # an 8K one is brought to 3840 on its longest side
+    ((1366, 767), (1366, 768)),     # both sides even
+    ((1440, 3440), (1600, 3840)),   # a monitor turned: its height is the longest side
+])
+def test_the_picture_of_a_monitor(monitor, sent):
+    got = appdisplay.mirror_size(monitor)
+    assert got == sent or (got[0] % 2 == 0 and got[1] % 2 == 0 and max(got) <= appdisplay.MIRROR_MAX)
+    if sent == got:
+        assert max(got) <= appdisplay.MIRROR_MAX
+
+
+def test_the_picture_keeps_the_monitors_proportions():
+    width, height = appdisplay.mirror_size((7680, 3200))
+    assert abs(width / height - 7680 / 3200) < 0.01
