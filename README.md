@@ -281,7 +281,7 @@ tablet camera* and a microphone called *Tablet microphone (Plus One)*: pick
 them in your video-call program like any other. The tablet captures only
 while a program on the PC uses one of them (a call, the Camera app), and
 stops a few seconds after it lets go; the switch off removes the device from
-the PC altogether. While a switch is on, any program on this PC can use
+the PC altogether, and so does the tablet not answering (it comes back when it does). While a switch is on, any program on this PC can use
 it, as with a webcam plugged in: the window says which program does, and
 the tablet says so in its notification. They go over **WebRTC**, as in a video call: Google's
 libwebrtc on the tablet (the sound's gain control, congestion control,
@@ -312,16 +312,16 @@ noise reduction:
 Then, whichever: a compressor and a limiter (swh-plugins') bring the voice
 to about -18 dBFS, as calls want, without its peaks going over -1 dBFS.
 
-The webcam is a v4l2loopback device. The `.deb` sets it up; from source or
-the Flatpak, once:
-
-```bash
-sudo cp data/plus-one-camera-options.conf /etc/modprobe.d/ && sudo cp data/plus-one-camera.conf /etc/modules-load.d/ \
-    && sudo modprobe v4l2loopback
-```
-
-Ubuntu's recent kernels include the module; on older ones, `sudo apt install
-v4l2loopback-dkms` first.
+The webcam is a v4l2loopback device, made by Plus One while the tablet
+answers and removed when it does not (the microphone and the speakers come
+and go the same way: [docs/PRESENCE.md](docs/PRESENCE.md)). The `.deb` sets
+up all that needs privilege, once, when it is installed: the module's
+options, loading it at boot, and a udev rule that lets the user in front of
+the PC make and remove the device. From source or the Flatpak, the same
+three files are in `data/` (`plus-one-camera-options.conf`,
+`plus-one-camera.conf`, `70-plus-one-v4l2loopback.rules`; the package's
+`postinst` says where each goes). Ubuntu's recent kernels include the module;
+on older ones, the `v4l2loopback-dkms` package.
 
 ### The tablet's speakers
 

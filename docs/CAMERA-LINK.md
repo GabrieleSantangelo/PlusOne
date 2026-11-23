@@ -11,7 +11,8 @@ fallback for a tablet or a PC that does not have this.
 - The PC asks, on the feature's **control channel** (feature `camera`, opened by
   the PC as now): the same request as WebRTC's, without `sdp`, with
   `"transport": "link"`.
-- The tablet captures (Camera2), encodes (MediaCodec H.264, hardware) and **opens
+- The tablet captures (Camera2), encodes (MediaCodec, hardware: H.265 or H.264, see
+  "The codec") and **opens
   the media channel itself**, toward the PC, class `video`:
   feature `camera-media`, channel name = the request's `use` (8 hex digits).
   The PC serves `camera-media` (plusone_link `serve`) while its webcam switch is on.
@@ -34,12 +35,18 @@ WebRTC as before.
 PC -> tablet:
 
     {"type":"camera","transport":"link","use":"ab12cd34","facing":"front",
-     "width":1920,"height":1080,"fps":30,"bitrate":5000000}
+     "width":1920,"height":1080,"fps":30,"bitrate":5000000,"codecs":["hevc","h264"]}
+
+`codecs` is what this PC can decode, in its order of preference (see "The codec").
 
 The tablet's checks are the WebRTC path's (off, permission, stopped, background:
 `refused` with the same reasons). Then it opens the media channel and answers:
 
-    {"type":"camera-link","codec":"h264","width":1920,"height":1080,"fps":30,"rotation":90}
+    {"type":"camera-link","codec":"hevc","width":1920,"height":1080,"fps":30,"rotation":90}
+
+`codec` is the one the tablet really uses ("hevc" or "h264"; missing means "h264"):
+one of the request's `codecs`. The PC fails the session (and makes it again) on an
+answer with a codec it did not offer, or an unknown one.
 
 `rotation` (0, 90, 180 or 270) is the degrees clockwise the PC turns the decoded
 picture to make it upright (the camera's sensor orientation and the tablet's
@@ -54,6 +61,21 @@ again, as with WebRTC). While the session lasts the PC may send:
 `keyframe` asked again while a key frame is on its way is a no-op (the tablet
 makes at most one per KEYFRAME_MIN_MS = 300 ms).
 
+## The codec
+
+PC and tablet agree it, so that H.265 is used when both have it and H.264 otherwise:
+
+- The PC lists in `codecs` what it can decode, best first: `"hevc"` when it has an
+  H.265 decoder (VA-API `vah265dec` on the GPU, or `avdec_h265`), and `"h264"` always.
+  `PLUSONE_CODEC=h264` on the PC offers only `["h264"]` (as the display's does).
+  A request without `codecs` is a PC of before: H.264.
+- The tablet picks **the first of the PC's offers that it can encode**, encodes with it
+  and answers with the one it really uses. If none is common it refuses
+  with the reason `unavailable` (the PC asks again later, as for any `unavailable`).
+- The PC builds its decode chain when it has the answer, as the codec is known only
+  then. The channel may open before the answer arrives: the PC keeps the first
+  frames (30 at most) and decodes them once the chain is up.
+
 ## The media channel
 
 Each message is one **piece** of a frame, written with the Video head the core
@@ -61,13 +83,14 @@ takes off (docs/LINK.md, `session/grouped.rs`):
 
     head (5 bytes, taken off by the link):  flags u8 (IN_GROUP=1, LAST=2, KEY=4) | group u32 BE
     piece header (17 bytes, big-endian):    flags u8 (bit 0: key frame) | frame u32 | index u16 | count u16 | captured i64
-    data:                                   at most PIECE = 1200 bytes of Annex B H.264
+    data:                                   at most PIECE = 1200 bytes of Annex B (of the answer's codec)
 
 - The group is the frame number (`frame`, from 0, wraps at 2^32). KEY in the
   head is the key frame's; LAST on the frame's last piece (index == count-1).
 - `captured`: the tablet's `SystemClock.elapsedRealtimeNanos()` at capture.
-- A key frame's data starts with the codec's SPS/PPS (Annex B, start codes),
-  then the IDR: every key frame is whole by itself. Frames are access units.
+- A key frame's data starts with the codec's parameter sets (Annex B, start codes:
+  H.264 SPS/PPS; H.265 VPS/SPS/PPS before each IDR), then the IDR: every key frame is
+  whole by itself. Frames are access units of the answer's codec.
 - No B-frames, no audio. Resolution and fps are the request's; the encoder's
   bitrate follows the budget (below), never above the request's `bitrate`.
 
@@ -101,7 +124,8 @@ takes off (docs/LINK.md, `session/grouped.rs`):
   and are given up, the key frame and what follows are decoded.
 - Until the first key frame nothing is decoded. The webcam keeps showing the last
   picture while frames are missing (`FREEZE_MAX`), as it does now.
-- The decoder is `h264_decoder()`'s, then a `videoflip` for the answer's `rotation`
+- The decoder is the answer's codec's (H.264: `h264_decoder()`'s or the GPU's; H.265:
+  the GPU's `vah265dec` or `avdec_h265`), then a rotation element for the answer's `rotation`
   (none for 0), in front of the same `videoconvert ! videoscale ! videorate !
   caps ! appsink` as WebRTC's chain.
 

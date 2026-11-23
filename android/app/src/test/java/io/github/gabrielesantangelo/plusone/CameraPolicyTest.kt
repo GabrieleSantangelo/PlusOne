@@ -149,4 +149,38 @@ class CameraPolicyTest {
             assertEquals("$sensor $front $display", want, CameraPicks.rotation(sensor, front == 1, display))
         }
     }
+
+    @Test
+    fun theCodecIsTheFirstOfThePcsOffersTheTabletCanDo() {
+        val hevc = listOf("hevc", "h264")
+        assertEquals("hevc", CameraCodecs.choose(hevc, hevcEncoder = true))
+        assertEquals("h264", CameraCodecs.choose(hevc, hevcEncoder = false))
+        assertEquals("h264", CameraCodecs.choose(listOf("h264", "hevc"), hevcEncoder = true))  // the PC's order
+        assertEquals("h264", CameraCodecs.choose(listOf("h264"), hevcEncoder = true))
+        assertEquals("hevc", CameraCodecs.choose(listOf("hevc"), hevcEncoder = true))
+        assertEquals("h264", CameraCodecs.choose(listOf("hevc"), hevcEncoder = false))
+    }
+
+    @Test
+    fun unknownNamesAreSkippedAndNothingKnownIsH264() {
+        assertEquals("hevc", CameraCodecs.choose(listOf("av1", "vp9", "hevc", "h264"), hevcEncoder = true))
+        assertEquals("h264", CameraCodecs.choose(listOf("av1", "vp9", "h264"), hevcEncoder = true))
+        assertEquals("h264", CameraCodecs.choose(listOf("av1"), hevcEncoder = true))
+        assertEquals("h264", CameraCodecs.choose(emptyList(), hevcEncoder = true))
+        assertEquals("h264", CameraCodecs.choose(listOf("HEVC"), hevcEncoder = true))  // names as the PC writes them
+    }
+
+    @Test
+    fun aPcOfBeforeOffersOnlyH264() {
+        assertEquals(listOf("h264"), CameraCodecs.offered(null))
+        assertEquals("h264", CameraCodecs.choose(CameraCodecs.offered(null), hevcEncoder = true))
+        assertEquals(listOf("hevc", "h264"), CameraCodecs.offered(org.json.JSONArray(listOf("hevc", "h264"))))
+    }
+
+    @Test
+    fun hevcIsGivenSixtyPercentOfTheBitrateAskedForH264() {
+        assertEquals(3_000_000, CameraCodecs.target(CameraCodecs.HEVC, 5_000_000))
+        assertEquals(5_000_000, CameraCodecs.target(CameraCodecs.H264, 5_000_000))
+        assertEquals(1_500_000, CameraCodecs.target(CameraCodecs.HEVC, 2_500_000))
+    }
 }

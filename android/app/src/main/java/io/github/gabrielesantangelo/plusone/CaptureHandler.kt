@@ -14,17 +14,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
 /** A program on the PC uses the camera or the microphone: sent over WebRTC
- * (RtcCapture) to the PC that offered on the link, until it hangs up; the
- * camera, if the PC asks for "transport":"link", over the link's core
- * (CameraLinkCapture, docs/CAMERA-LINK.md). Only if the user lets the PC
+ * (RtcCapture) to the PC that offered on the link, until it hangs up; either, if the
+ * PC asks for "transport":"link", over the link's core (CameraLinkCapture,
+ * docs/CAMERA-LINK.md; MicLinkCapture, docs/MIC-LINK.md). Only if the user lets the PC
  * have it, here. */
 class CaptureHandler(private val service: CompanionService) : Handler {
     override val types = setOf("camera", "microphone")
 
     private val asked = ConcurrentHashMap<String, Long>()  // kind -> when the user was
 
-    /** The camera at 2: over the link's core, besides WebRTC (the PC's choice, per request). */
-    override fun linkVersion(type: String) = if (type == "camera") 2 else 1
+    /** The camera and the microphone at 2: over the link's core, besides WebRTC (the PC's choice, per request). */
+    override fun linkVersion(type: String) = if (type == "camera" || type == "microphone") 2 else 1
 
     override fun handle(link: Link, request: JSONObject, size: Long): Boolean {
         val kind = request.optString("type")
@@ -51,7 +51,9 @@ class CaptureHandler(private val service: CompanionService) : Handler {
         val permission = if (camera) Manifest.permission.CAMERA else Manifest.permission.RECORD_AUDIO
         if (service.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) return ask("permission")
         Notifications.cancelDevice(service, kind)  // allowed now
-        if (request.optString("transport") == "link") return overLink(link, request, kind, use)
+        if (request.optString("transport") == "link") {
+            return if (camera) overLink(link, request, kind, use) else micOverLink(link, request, kind, use)
+        }
         val offer = request.optString("sdp")
         if (offer.isEmpty()) {
             link.refuse("unavailable")  // a PC of before WebRTC
@@ -101,14 +103,15 @@ class CaptureHandler(private val service: CompanionService) : Handler {
                 return false
             }
             val started = try {
-                capture.start(openMedia(link, use) ?: throw java.io.IOException("the media channel did not open"))
+                capture.start(openMedia(link, use, "camera-media", "video")
+                    ?: throw java.io.IOException("the media channel did not open"))
             } catch (e: Exception) {
                 Log.w(CompanionService.TAG, "$kind not available: $e")
                 link.refuse("unavailable")
                 return false
             }
             link.onMessage = { if (it.optString("type") == "keyframe") capture.keyframe() }
-            link.send(JSONObject().put("type", "camera-link").put("codec", "h264").put("width", started.width)
+            link.send(JSONObject().put("type", "camera-link").put("codec", started.codec).put("width", started.width)
                 .put("height", started.height).put("fps", started.fps).put("rotation", started.rotation))
             capture.begin()
             service.showSessions()
@@ -124,25 +127,59 @@ class CaptureHandler(private val service: CompanionService) : Handler {
         return false
     }
 
-    /** The media channel toward the PC, within CameraLinkCapture.OPEN_WAIT; null if it does not come. */
-    private fun openMedia(link: Link, use: String): LinkChannel? {
+    /** The microphone over the link's core (docs/MIC-LINK.md): as the camera's, with a
+     * realtime channel and Opus from AudioRecord. */
+    private fun micOverLink(link: Link, request: JSONObject, kind: String, use: String): Boolean {
+        val capture = MicLinkCapture(service, request) { link.close() }
+        service.began(capture, CompanionService.Session(kind, link, use))
+        try {
+            if (!service.allowedTypes(kind) && !service.foreground(kind)) {
+                link.refuse("background")
+                return false
+            }
+            val started = try {
+                capture.start(openMedia(link, use, "mic-media", "realtime")
+                    ?: throw java.io.IOException("the media channel did not open"))
+            } catch (e: Exception) {  // no Opus encoder, no microphone, no channel: the PC uses WebRTC
+                Log.w(CompanionService.TAG, "$kind not available: $e")
+                link.refuse("unavailable")
+                return false
+            }
+            link.send(JSONObject().put("type", "microphone-link").put("codec", started.codec).put("rate", started.rate)
+                .put("channels", started.channels).put("frame_ms", started.frameMs))
+            capture.begin()
+            service.showSessions()
+            Notifications.inUse(service, kind, link.pc)  // seen, with Stop
+            service.lowLatency()
+            // The PC holds it as long as its program uses the device, and pings.
+            link.hold()
+        } finally {
+            capture.stop()
+            service.ended(capture)
+            Notifications.cancelInUse(service, kind)
+        }
+        return false
+    }
+
+    /** The media channel toward the PC (feature, class), within CameraLinkCapture.OPEN_WAIT; null if it does not come. */
+    private fun openMedia(link: Link, use: String, feature: String, kind: String): LinkChannel? {
         val core = service.link ?: return null
         val opened = CompletableFuture<LinkChannel>()
         Thread({
             try {
-                val channel = core.open(link.fingerprint, "camera-media", use, "video")
+                val channel = core.open(link.fingerprint, feature, use, kind)
                 if (!opened.complete(channel)) channel.close()  // too late: nobody waits for it
             } catch (e: Exception) {
                 opened.completeExceptionally(e)
             }
-        }, "plusone-camera-open").start()
+        }, "plusone-$feature-open").start()
         return try {
             opened.get(CameraLinkCapture.OPEN_WAIT, TimeUnit.SECONDS)
         } catch (e: TimeoutException) {
             opened.cancel(true)
             null
         } catch (e: ExecutionException) {
-            Log.w(CompanionService.TAG, "camera: media channel: ${e.cause}")
+            Log.w(CompanionService.TAG, "$feature: media channel: ${e.cause}")
             null
         }
     }

@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The tablet's camera for the PC over the link's core (docs/CAMERA-LINK.md):
- * Camera2 into a hardware H.264 encoder through its input surface, each frame
+ * Camera2 into a hardware H.264 or HEVC encoder through its input surface, each frame
  * cut into pieces (CameraPieces) onto the media channel, a Video channel, which
  * the core's one congestion controller paces. The encoder follows the budget it
  * tells (Budgets); a frame the channel has no room for is dropped, not waited
@@ -42,8 +42,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class CameraLinkCapture(private val context: Context, private val request: JSONObject,
                         private val onFailure: () -> Unit) {
     /** What the encoder runs at: the size the camera had nearest to the request's;
-     * rotation: degrees clockwise the PC turns the decoded picture to make it upright. */
-    class Started(val width: Int, val height: Int, val fps: Int, val rotation: Int)
+     * codec: "hevc" or "h264", the one really used; rotation: degrees clockwise
+     * the PC turns the decoded picture to make it upright. */
+    class Started(val width: Int, val height: Int, val fps: Int, val rotation: Int, val codec: String)
 
     private val requested = request.optInt("bitrate", 2_500_000).coerceIn(100_000, 50_000_000)
     private var thread: HandlerThread? = null
@@ -55,6 +56,8 @@ class CameraLinkCapture(private val context: Context, private val request: JSONO
     private var drain: Thread? = null
     private var reader: Thread? = null
     private var bitrate: BitratePolicy? = null
+    private var codecName = MediaFormat.MIMETYPE_VIDEO_AVC
+    private var hevc = false  // the encoder's codec: its key frames' parameter sets differ
     private var realtime = true  // the camera's timestamps are SystemClock.elapsedRealtimeNanos()'s
     private val policy = SendPolicy()
     private val sync = AtomicBoolean()  // a key frame wanted, asked from any thread, made by the drain's
@@ -95,10 +98,24 @@ class CameraLinkCapture(private val context: Context, private val request: JSONO
             CameraCharacteristics.LENS_FACING_FRONT, display)
         realtime = characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
             CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
-        val rates = BitratePolicy(requested, BitratePolicy.start(requested, Budgets.last(channel.device)))
-        bitrate = rates
-
-        val encoder = encoder(size, fps, rates.current)
+        val offered = CameraCodecs.offered(request.optJSONArray("codecs"))
+        val chosen = CameraCodecs.choose(offered, CameraCodecs.hevcEncoderName() != null)
+        // The PC's bitrate is for H.264; HEVC makes as good a picture with less of it (CameraCodecs.target).
+        fun ratesFor(codec: String): BitratePolicy {
+            val most = CameraCodecs.target(codec, requested)
+            return BitratePolicy(most, BitratePolicy.start(most, Budgets.last(channel.device))).also { bitrate = it }
+        }
+        var rates = ratesFor(chosen)
+        // An HEVC encoder that will not configure: H.264, if the PC offered it; else it throws (unavailable).
+        val encoder = try {
+            encoder(chosen, size, fps, rates.current)
+        } catch (e: Exception) {
+            if (chosen != CameraCodecs.HEVC || CameraCodecs.H264 !in offered) throw e
+            Log.w(CompanionService.TAG, "camera: no HEVC encoder: $e")
+            rates = ratesFor(CameraCodecs.H264)
+            encoder(CameraCodecs.H264, size, fps, rates.current)
+        }
+        hevc = codecName == MediaFormat.MIMETYPE_VIDEO_HEVC
         val input = encoder.createInputSurface().also { surface = it }
         encoder.start()
         val handler = Handler(HandlerThread("plusone-camera").also { thread = it; it.start() }.looper)
@@ -125,7 +142,7 @@ class CameraLinkCapture(private val context: Context, private val request: JSONO
         // The PC closing the channel ends the session; writes find it out only with a frame to send.
         reader = Thread({ watch(channel) }, "plusone-camera-in").also { it.start() }
         Budgets.listen(budget)
-        return Started(size.width, size.height, fps, rotation)
+        return Started(size.width, size.height, fps, rotation, if (hevc) CameraCodecs.HEVC else CameraCodecs.H264)
     }
 
     /** The frames go to the PC from now: its answer is sent, a key frame is made. */
@@ -193,9 +210,10 @@ class CameraLinkCapture(private val context: Context, private val request: JSONO
 
     /** The hardware encoder, low latency and CBR, no B-frames, a key frame only
      * when asked for (an interval of an hour); a device that refuses an option
-     * gets the encoder without the ones that are not essential. */
-    private fun encoder(size: CameraPicks.Dim, fps: Int, bps: Int): MediaCodec {
-        fun format(extras: Boolean) = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, size.width, size.height).apply {
+     * gets the encoder without the ones that are not essential. Throws if neither configures. */
+    private fun encoder(codecChoice: String, size: CameraPicks.Dim, fps: Int, bps: Int): MediaCodec {
+        val mime = if (codecChoice == CameraCodecs.HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        fun format(extras: Boolean) = MediaFormat.createVideoFormat(mime, size.width, size.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
@@ -208,10 +226,13 @@ class CameraLinkCapture(private val context: Context, private val request: JSONO
             }
         }
         for (extras in listOf(true, false)) {
-            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            // HEVC by the hardware one's name: the first of its type might not be it.
+            val encoder = CameraCodecs.hevcEncoderName().takeIf { mime == MediaFormat.MIMETYPE_VIDEO_HEVC }
+                ?.let { MediaCodec.createByCodecName(it) } ?: MediaCodec.createEncoderByType(mime)
             try {
                 encoder.configure(format(extras), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 codec = encoder
+                codecName = mime
                 return encoder
             } catch (e: Exception) {
                 encoder.release()
@@ -251,7 +272,7 @@ class CameraLinkCapture(private val context: Context, private val request: JSONO
                     val data = ByteArray(info.size).also { buffer.position(info.offset); buffer.get(it) }
                     val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                     val captured = if (realtime) info.presentationTimeUs * 1000 else SystemClock.elapsedRealtimeNanos()
-                    if (send(encoder, number, key, captured, if (key) AnnexB.forKey(config, data) else data)) number++
+                    if (send(encoder, number, key, captured, if (key) AnnexB.forKey(config, data, hevc) else data)) number++
                 } finally {
                     encoder.releaseOutputBuffer(index, false)
                 }

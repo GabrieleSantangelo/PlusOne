@@ -41,12 +41,32 @@ object CameraPieces {
 /** H.264 as the encoder gives it (Annex B). */
 object AnnexB {
     /** The key frame whole by itself: the codec's parameter sets (config:
-     * SPS and PPS with their start codes) ahead of the IDR, unless the
-     * encoder put them there already. */
-    fun forKey(config: ByteArray?, frame: ByteArray): ByteArray =
-        if (config == null || config.isEmpty() || hasSps(frame)) frame else config + frame
+     * SPS and PPS, for HEVC VPS too, with their start codes) ahead of the IDR,
+     * unless the encoder put them there already. */
+    fun forKey(config: ByteArray?, frame: ByteArray, hevc: Boolean = false): ByteArray =
+        if (config == null || config.isEmpty() || hasParameterSets(frame, hevc)) frame else config + frame
 
-    /** Whether an SPS comes before the frame's first slice. */
+    /** Whether the parameter sets come before the frame's first slice. */
+    fun hasParameterSets(frame: ByteArray, hevc: Boolean): Boolean = if (hevc) hasHevcSets(frame) else hasSps(frame)
+
+    /** HEVC: a VPS (32) or an SPS (33) before the first slice (a VCL NAL, type under 32: IDR is 19 and 20). */
+    private fun hasHevcSets(frame: ByteArray): Boolean {
+        var i = 0
+        while (i + 3 < frame.size) {
+            if (frame[i].toInt() == 0 && frame[i + 1].toInt() == 0 && frame[i + 2].toInt() == 1) {
+                when ((frame[i + 3].toInt() shr 1) and 0x3F) {
+                    32, 33 -> return true
+                    in 0..31 -> return false
+                }
+                i += 3
+            } else {
+                i++
+            }
+        }
+        return false
+    }
+
+    /** H.264: whether an SPS comes before the frame's first slice. */
     fun hasSps(frame: ByteArray): Boolean {
         var i = 0
         while (i + 3 < frame.size) {

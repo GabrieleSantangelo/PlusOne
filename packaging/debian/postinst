@@ -20,9 +20,37 @@ if [ "$1" = "configure" ]; then
             chmod 600 /dev/uhid 2>/dev/null || true
             setfacl -b /dev/uhid 2>/dev/null || true
         fi
-        # The camera's loopback device, if the kernel has the module (else
-        # v4l2loopback-dkms brings it); Plus One says so in its window otherwise.
+        # The camera's loopback module, if the kernel has it (else v4l2loopback-dkms brings it);
+        # Plus One says so in its window otherwise. No device of its own: Plus One makes and
+        # removes the webcam through the module's control node (docs/PRESENCE.md).
+        # Loaded already with the two fixed devices of an older package, and no other loopback
+        # device on this PC: reloaded with the new options, if no program has one open
+        # (modprobe -r fails then, and nothing changes: they apply at the next boot or the next
+        # time the module is loaded, and Plus One uses what is there meanwhile).
+        # A copy of the old two-device options in /etc (an older README said to put it there):
+        # it has the file's own name, so it hides this package's new one for good. Taken away only
+        # when it is exactly the old text, never a file the user changed.
+        copy=/etc/modprobe.d/plus-one-camera-options.conf
+        if [ -f "$copy" ] && [ "$(grep -v '^[[:space:]]*#' "$copy" | grep -v '^[[:space:]]*$')" = \
+            'options v4l2loopback devices=2 exclusive_caps=1,0 card_label="Plus One tablet camera,Plus One tablet camera"' ]; then
+            rm -f "$copy"
+        fi
+        if [ -d /sys/module/v4l2loopback ]; then
+            ours= other=
+            for dev in /sys/class/video4linux/video*; do
+                [ -e "$dev" ] || continue
+                case "$(readlink -f "$dev")" in */virtual/*) ;; *) continue ;; esac  # (a camera, not a loopback)
+                case "$(cat "$dev/name" 2>/dev/null)" in "Plus One tablet camera"*) ours=1 ;; *) other=1 ;; esac
+            done
+            if [ -n "$ours" ] && [ -z "$other" ]; then
+                modprobe -r v4l2loopback 2>/dev/null || true
+            fi
+        fi
         modprobe v4l2loopback 2>/dev/null || true
+        # The module's control node is the user's (the package's udev rule: uaccess).
+        udevadm control --reload 2>/dev/null || true
+        udevadm trigger --subsystem-match=misc --sysname-match=v4l2loopback 2>/dev/null || true
+        udevadm settle 2>/dev/null || true
     fi
     # The link's socket for every user, from their next login (Plus One
     # starts it in a session already open).

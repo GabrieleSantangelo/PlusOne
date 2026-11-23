@@ -32,6 +32,7 @@ def device_status(kind, state, users=()):
             "off": _("As a sound output for this PC's programs"),
             "ready": _("On: choose “Tablet speakers” as the output in the Sound settings"),
             "in use": _("Playing {programs}").format(programs=", ".join(users)) if users else _("Playing"),
+            "waiting": _("On: the output appears when the tablet answers"),
             "away": _("A program plays on the speakers, but the tablet is not reachable"),
             "tablet-off": _("Not allowed on the tablet: Plus One → For the PC"),
             "tablet-unpaired": _("The tablet no longer knows this PC: pair it again"),
@@ -43,8 +44,7 @@ def device_status(kind, state, users=()):
     if state == "webrtc":
         return _("Needs WebRTC for GStreamer: gstreamer1.0-nice and gir1.2-gst-plugins-bad-1.0")
     if state == "reload":
-        return _("The webcam module is loaded with other settings: sudo modprobe -r v4l2loopback && "
-                 "sudo modprobe v4l2loopback")
+        return _("The webcam module is loaded with other settings: it applies after a restart")
     if state == "decoder":
         return _("Needs an H.264 decoder: gstreamer1.0-libav")
     camera = kind == "camera"
@@ -54,6 +54,8 @@ def device_status(kind, state, users=()):
         else _("On: the tablet turns its microphone on while a program uses it"),
         # Which program: any on this PC may use it while the switch is on.
         "in use": _("In use by {programs}").format(programs=", ".join(users)) if users else _("In use"),
+        "waiting": _("On: the webcam appears when the tablet answers") if camera
+        else _("On: the microphone appears when the tablet answers"),
         "away": _("A program uses the camera, but the tablet is not reachable") if camera
         else _("A program uses the microphone, but the tablet is not reachable"),
         "tablet-off": _("Not allowed on the tablet: Plus One → For the PC"),

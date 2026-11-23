@@ -112,3 +112,35 @@ object CameraPicks {
         ranges.sortedWith(compareBy({ if (it.last >= fps) 0 else 1 }, { kotlin.math.abs(it.last - fps) }, { -it.first }))
             .firstOrNull()
 }
+
+/** The codec of the camera over the link: the PC offers what it decodes, in
+ * its order ("codecs"; none: a PC of before, H.264), the tablet takes the first
+ * it can encode. */
+object CameraCodecs {
+    const val HEVC = "hevc"
+    const val H264 = "h264"
+
+    /** HEVC's share of the bitrate the PC asked for (it asks as for H.264): the same picture in about
+     * 60 % of the bits, which is what choosing it is for. */
+    const val HEVC_SHARE = 0.6
+
+    /** The most the encoder may be given for codec, of the bit/s the PC asked for. */
+    fun target(codec: String, requested: Int): Int =
+        if (codec == HEVC) (requested * HEVC_SHARE).toInt().coerceAtLeast(1) else requested
+
+    fun offered(codecs: org.json.JSONArray?): List<String> =
+        if (codecs == null) listOf(H264) else List(codecs.length()) { codecs.optString(it) }
+
+    /** The first of offered the tablet can do (HEVC only with a hardware encoder); else H.264. */
+    fun choose(offered: List<String>, hevcEncoder: Boolean): String =
+        offered.firstOrNull { it == H264 || (it == HEVC && hevcEncoder) } ?: H264
+
+    /** The name of this tablet's hardware HEVC encoder (c2.exynos.hevc.encoder), if it has one. */
+    fun hevcEncoderName(): String? = try {
+        android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+            .firstOrNull { it.isEncoder && it.isHardwareAccelerated &&
+                it.supportedTypes.any { type -> type.equals(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC, true) } }?.name
+    } catch (e: Exception) {
+        null
+    }
+}

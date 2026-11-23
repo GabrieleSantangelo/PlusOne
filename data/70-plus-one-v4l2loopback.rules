@@ -1,0 +1,4 @@
+# The user in front of the PC may use v4l2loopback's control node (/dev/v4l2loopback),
+# which Plus One uses to make and remove the tablet's webcam as the tablet comes and
+# goes: no root, no sudo. uaccess is read by 73-seat-late.rules, so this comes before it.
+KERNEL=="v4l2loopback", SUBSYSTEM=="misc", TAG+="uaccess"

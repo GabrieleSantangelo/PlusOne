@@ -3,12 +3,14 @@ frames, put together here, decoded into the webcam's chain.
 
 The tablet opens a Video channel toward this PC (feature "camera-media",
 name = the request's "use"), each message one piece of a frame: a 17-byte
-header (PIECE) and Annex B H.264. FrameAssembler is the part with no GStreamer
+header (PIECE) and Annex B H.264 or H.265 (the codec the app answers with). FrameAssembler is the part with no GStreamer
 in it: pieces in, whole frames out, and the word that a key frame is needed.
 LinkReceiver is what devices.Feed uses as a session (as rtc.Receiver is):
 Media serves the feature once for the camera and hands each channel to the
 session whose "use" it carries.
 """
+import collections
+import os
 import struct
 import threading
 import time
@@ -28,9 +30,12 @@ except ImportError:  # a Plus One without the link: WebRTC only
 
 FEATURE = "camera-media"
 # The app's rotation (degrees clockwise to be upright) as videoflip's method: any other value is 0.
-ROTATIONS = {90: "clockwise", 180: "rotate-180", 270: "counterclockwise"}
+ROTATIONS = {90: "clockwise", 180: "rotate-180", 270: "counterclockwise"}  # videoflip's methods
+VA_ROTATIONS = {90: "90r", 180: "180", 270: "90l"}  # vapostproc's video-direction (the GPU turns it)
 PIECE = struct.Struct("!BIHHq")  # flags (bit 0: key frame) | frame | index | count | captured (ns)
 KEY = 1
+CODECS = {"h264": "video/x-h264", "hevc": "video/x-h265"}  # the answer's names, and their caps
+EARLY = 30  # frames kept for the decoder that is not built yet (the channel may beat the app's answer)
 ASK_MIN = 0.3  # seconds between two key frame requests, the tablet makes at most one each (KEYFRAME_MIN_MS)
 ASK_AGAIN = 1.0  # seconds a key frame that does not come is waited for before asking again
 GRACE = 0.25  # seconds a whole frame waits for an older one that is incomplete (QUIC sends it again) before that is given up
@@ -180,23 +185,26 @@ class LinkReceiver:
     offer(), answer(), failed(), losses(), close(); use_link() is told the
     control channel, which key frames are asked on.
 
-    tail: the decode chain from h264parse to the appsink "decoded" (what
-    devices.Camera shares with its WebRTC chain, with a videoflip named
-    "rotate" after the decoder for the app's rotation); on_chain(pipeline) is
-    called once the app has answered (the camera then watches its picture).
-    media: the Media that hands this session its channel, or None (run()
-    is called by whoever has the channel)."""
+    tail(codec): the decode chain for the codec the app answers with ("h264" or
+    "hevc"), from its parser to the appsink "decoded" (what devices.Camera
+    shares with its WebRTC chain, with an element named "rotate" in it, for the
+    app's rotation); a string is the same for both. offered: the codecs this PC
+    asked for, best first (the request's "codecs"): the answer's is one of them.
+    The decode pipeline is built by answer(), once the codec is known; on_chain(pipeline)
+    is called then (the camera starts to watch its picture). The frames that
+    came before it wait, EARLY at most. media: the Media that hands this
+    session its channel, or None (run() is called by whoever has the channel)."""
 
-    def __init__(self, media, use, tail, on_chain):
+    def __init__(self, media, use, tail, on_chain, offered=("h264",)):
         Gst.init(None)
         self.use, self.media, self.on_chain = use, media, on_chain
+        self.tail = tail if callable(tail) else (lambda codec: tail)
+        self.offered = list(offered)
+        self.codec = None  # the answer's
         self.assembler = FrameAssembler()
         self.asked = 0
-        self.pipeline = Gst.parse_launch(
-            "appsrc name=pieces is-live=true format=time do-timestamp=false block=false "
-            "caps=video/x-h264,stream-format=byte-stream,alignment=au ! " + tail)
-        self._source = self.pipeline.get_by_name("pieces")
-        self._rotate = self.pipeline.get_by_name("rotate")  # the tail's videoflip, if it has one
+        self.pipeline = self._source = self._rotate = None
+        self._early = collections.deque(maxlen=EARLY)  # buffers, until answer() builds the pipeline
         self._tablet = None  # the ChannelLink: its control channel takes the key frame requests
         self._lock = threading.Lock()
         self._closed = False
@@ -210,7 +218,6 @@ class LinkReceiver:
         self.broken = None
         if media is not None:
             media.register(use, self)
-        self.pipeline.set_state(Gst.State.PLAYING)
 
     @property
     def device(self):
@@ -226,13 +233,36 @@ class LinkReceiver:
         return None  # nothing to offer: the tablet opens the media channel
 
     def answer(self, reply):
-        """The app's camera-link answer: ValueError if it is not what is decoded here.
-        Its "rotation" (degrees clockwise to be upright; else 0) turns the decoded picture."""
-        if reply.get("codec", "h264") != "h264":
-            raise ValueError(f"the app sends {reply.get('codec')!r}, not h264")
-        if self._rotate is not None:
-            self._rotate.set_property("method", ROTATIONS.get(reply.get("rotation"), "none"))
-        self.on_chain(self.pipeline)
+        """The app's camera-link answer: ValueError if its codec is not one of those
+        offered. Builds the decode pipeline for it. Its "rotation" (degrees
+        clockwise to be upright; else 0) turns the decoded picture."""
+        codec = reply.get("codec") or "h264"
+        if codec not in CODECS or codec not in self.offered:
+            raise ValueError(f"the app sends {codec!r}, not one of {self.offered}")
+        pipeline = Gst.parse_launch(f"appsrc name=pieces is-live=true format=time do-timestamp=false block=false "
+                                    f"caps={CODECS[codec]},stream-format=byte-stream,alignment=au "
+                                    f"! {self.tail(codec)}")
+        rotate = pipeline.get_by_name("rotate")  # the tail's, if it has one
+        if rotate is not None:
+            turn = reply.get("rotation")
+            if rotate.get_factory().get_name() == "vapostproc":
+                rotate.set_property("video-direction", VA_ROTATIONS.get(turn, "identity"))
+            else:
+                rotate.set_property("method", ROTATIONS.get(turn, "none"))
+        source = pipeline.get_by_name("pieces")
+        pipeline.set_state(Gst.State.PLAYING)
+        try:
+            self.on_chain(pipeline)  # before the frames go in: the camera wants every picture
+        except BaseException:
+            pipeline.set_state(Gst.State.NULL)
+            raise
+        with self._lock:
+            if self._closed:
+                pipeline.set_state(Gst.State.NULL)
+                return
+            self.codec, self.pipeline, self._source, self._rotate = codec, pipeline, source, rotate
+            while self._early:  # what came first, in its order (a key frame is what matters)
+                source.emit("push-buffer", self._early.popleft())
 
     def losses(self):
         """(pieces received, frames given up, 0, key frames asked for)."""
@@ -241,8 +271,8 @@ class LinkReceiver:
     def failed(self):
         """Why the session is over, or None: what decodes broke, or the media
         channel ended (the tablet closed it, or the session)."""
-        bus = self.pipeline.get_bus()
-        while (message := bus.pop()) is not None:
+        bus = self.pipeline.get_bus() if self.pipeline is not None else None
+        while bus is not None and (message := bus.pop()) is not None:
             if message.type == Gst.MessageType.ERROR and not self.broken:
                 error, _debug = message.parse_error()
                 self.broken = f"{message.src.get_name()}: {error.message}"
@@ -257,7 +287,8 @@ class LinkReceiver:
             self._closed = True
         if self.media is not None:
             self.media.forget(self.use, self)
-        self.pipeline.set_state(Gst.State.NULL)
+        if self.pipeline is not None:
+            self.pipeline.set_state(Gst.State.NULL)
 
     # The channel.
 
@@ -312,13 +343,41 @@ class LinkReceiver:
         else:
             self._fresh = True
 
+    def _age(self, captured):
+        """ms since the tablet captured a frame, by its clock and PLUSONE_CAMERA_AGE's offset (ns: the
+        tablet's boot clock less this PC's, measured by the one who asks): a measure, not a feature."""
+        return (time.clock_gettime_ns(time.CLOCK_BOOTTIME) + int(os.environ["PLUSONE_CAMERA_AGE"]) - captured) / 1e6
+
+    def _tap(self, kind, age):
+        taps = self.__dict__.setdefault("_taps", {})
+        taps.setdefault(kind, []).append(age)
+        now = time.monotonic()
+        if now - self.__dict__.setdefault("_tapped", now) >= 1.0:
+            self._tapped = now
+            level = self._source.get_property("current-level-bytes") // 1000 if self._source else 0
+            said = " ".join(f"{k} {sorted(v)[len(v) // 2]:.0f}/{max(v):.0f} ms (n={len(v)})" for k, v in taps.items() if v)
+            log(f"camera age (median/max): {said}; decoder queue {level} KB; held {len(self.assembler._held) if hasattr(self.assembler, '_held') else '?'}")
+            taps.clear()
+
+    def decoded(self, pts):
+        """A decoded frame (its pts is the one `_decode` gave): its age, when measured."""
+        if "PLUSONE_CAMERA_AGE" in os.environ and self._base is not None:
+            self._tap("decoded", self._age(self._base + pts))
+
     def _decode(self, frame):
         if self._base is None:
             self._base = frame.captured
+        if "PLUSONE_CAMERA_AGE" in os.environ:
+            self._tap("assembled", self._age(frame.captured))
         buffer = Gst.Buffer.new_wrapped(frame.data)
         buffer.pts = max(0, frame.captured - self._base)  # the tablet's own spacing: arrival jitter is not the picture's
         buffer.dts = Gst.CLOCK_TIME_NONE
-        if self._source.emit("push-buffer", buffer) != Gst.FlowReturn.OK and not self._closed and not self._said:
+        with self._lock:
+            if self._source is None:  # the app has not answered yet: its codec is not known
+                self._early.append(buffer)
+                return
+            source = self._source
+        if source.emit("push-buffer", buffer) != Gst.FlowReturn.OK and not self._closed and not self._said:
             self._said = True
             log("camera: the decoder takes nothing more")
 
@@ -344,11 +403,13 @@ class LinkReceiver:
 
 
 class Media:
-    """The feature "camera-media" served for as long as the camera is on:
-    each channel the tablet opens goes to the session whose use is its name;
-    one for no session (one that ended, a stranger) is closed."""
+    """The feature "camera-media" (or another one: miclink.py serves "mic-media"
+    the same way) served for as long as the device is on: each channel the
+    tablet opens goes to the session whose use is its name; one for no
+    session (one that ended, a stranger) is closed."""
 
-    def __init__(self):
+    def __init__(self, feature=FEATURE):
+        self.feature = feature
         self._sessions = {}
         self._lock = threading.Lock()
         self._link = self._server = None
@@ -359,7 +420,7 @@ class Media:
             raise RuntimeError("no plus-one-link")
         self._link = plusone_link.Link()
         try:
-            self._server = self._link.serve(FEATURE, self._incoming)
+            self._server = self._link.serve(self.feature, self._incoming)
         except BaseException:
             self._link.close()
             self._link = None

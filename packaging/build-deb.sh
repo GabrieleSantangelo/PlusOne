@@ -30,7 +30,7 @@ chmod -R u=rwX,go=rX "$root/usr/lib/$pkg"
 cat > "$root/usr/bin/$pkg" <<LAUNCHER
 #!/bin/sh
 # -P: not the current directory's files first (a json.py in ~/Downloads).
-PYTHONPATH="/usr/lib/$pkg\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -P -m plusone "\$@"
+PYTHONPATH="/usr/lib/$pkg\${PYTHONPATH:+:\$PYTHONPATH}" exec python3 -X faulthandler -P -m plusone "\$@"
 LAUNCHER
 chmod 755 "$root/usr/bin/$pkg"
 
@@ -62,9 +62,12 @@ install -m 755 "$top/data/wifi-latency/plus-one-wifi-latency" "$root/usr/lib/$pk
 install -m 644 "$top/data/wifi-latency/io.github.gabrielesantangelo.plusone.wifi-latency.policy" \
     "$root/usr/share/polkit-1/actions/"
 install -m 644 "$top/data/$pkg-uhid.conf" "$root/usr/lib/modules-load.d/"
-# The tablet's camera as a webcam: a v4l2loopback device, loaded at boot.
+# The tablet's camera as a webcam: v4l2loopback, loaded at boot with no device (devices=0):
+# Plus One makes and removes the one webcam through the module's control node while the
+# tablet answers (docs/PRESENCE.md), which the user in front of the PC may use (uaccess).
 install -m 644 "$top/data/$pkg-camera.conf" "$root/usr/lib/modules-load.d/"
 install -m 644 "$top/data/$pkg-camera-options.conf" "$root/usr/lib/modprobe.d/$pkg-camera.conf"
+install -Dm 644 "$top/data/70-$pkg-v4l2loopback.rules" "$root/usr/lib/udev/rules.d/70-$pkg-v4l2loopback.rules"
 
 # Updates: each GitHub release is an APT repository signed with this key;
 # apt and Software Updater find new versions, unattended-upgrades installs

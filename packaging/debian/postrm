@@ -14,5 +14,10 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         chmod 600 /dev/uhid 2>/dev/null || true
         setfacl -b /dev/uhid 2>/dev/null || true
     fi
+    # Likewise the webcam module's control node, which the rule had given the user.
+    udevadm trigger --action=change --subsystem-match=misc --sysname-match=v4l2loopback 2>/dev/null || true
+    if [ -e /dev/v4l2loopback ]; then
+        setfacl -b /dev/v4l2loopback 2>/dev/null || true
+    fi
 fi
 exit 0

@@ -160,11 +160,12 @@ class Budget:
             watcher.close()
 
 
-def connect(app_id, feature):
+def connect(app_id, feature, quiet=False):
     """The feature's session with the paired tablet whose id starts with
     app_id, over the link: a ChannelLink, or None (plus-one-link not running,
     the tablet not reached there, or its app not serving the feature): the
-    link of before then."""
+    link of before then. quiet: no line in the log for the last (presence.py
+    asks every few seconds while the tablet is away)."""
     if plusone_link is None:
         return None
     try:
@@ -177,7 +178,8 @@ def connect(app_id, feature):
             raise plusone_link.LinkError("not a paired tablet")
         control = connection.open(found["id"], feature, "control", plusone_link.CONTROL)
     except plusone_link.LinkError as e:
-        log(f"{feature}: not over the link ({e})")
+        if not quiet:
+            log(f"{feature}: not over the link ({e})")
         connection.close()
         return None
     return ChannelLink(connection, found["id"], feature, control, found.get("name") or "")

@@ -11,7 +11,7 @@ import pytest
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib  # noqa: E402
 
-from plusone import devices, link  # noqa: E402
+from plusone import camlink, devices, link  # noqa: E402
 
 
 def spin(until, timeout=5):
@@ -366,7 +366,7 @@ def test_the_tablet_is_told_whether_to_take_the_noise_out(monkeypatch):
     requests = []
 
     class FakeFeed:
-        def __init__(self, request, *args):
+        def __init__(self, request, *args, **kwargs):
             requests.append(request)
 
         def start(self):
@@ -669,7 +669,7 @@ def test_a_noise_reduction_that_cannot_keep_up_gives_way_to_the_tablets(monkeypa
     watching = []
 
     class FakeFeed:
-        def __init__(self, request, *args):
+        def __init__(self, request, *args, **kwargs):
             requests.append(request)
 
         def start(self):
@@ -965,7 +965,8 @@ def test_the_camera_asks_for_the_key_frame_through_the_link_session():
     assert asked == [1]
 
 
-def test_the_cameras_decode_chain_is_the_one_for_both_transports():
+def test_the_cameras_decode_chain_is_the_one_for_both_transports(monkeypatch):
+    monkeypatch.setattr(devices, "gpu_decoding", lambda: False)
     camera = devices.Camera.__new__(devices.Camera)
     camera.decoder, camera.out = "avdec_h264", "video/x-raw,format=YUY2"
     assert camera._decode_tail() == ("h264parse ! avdec_h264 output-corrupt=false ! videoconvert "
@@ -1008,3 +1009,528 @@ def test_the_camera_serves_the_media_channel_once_and_stops_with_the_camera(monk
         camera._by_link("00000002")  # stopped meanwhile: nothing served again
     camera.disable()
     assert started[0].closed and camera._media is None
+
+
+def test_the_decode_chain_is_the_gpus_where_there_is_one(monkeypatch):
+    monkeypatch.setattr(devices, "gpu_decoding", lambda: True)
+    camera = devices.Camera.__new__(devices.Camera)
+    camera.decoder, camera.out = "avdec_h264", "video/x-raw,format=YUY2"
+    tail = camera._decode_tail()
+    assert tail.startswith("h264parse ! vah264dec ! vapostproc add-borders=true ! videorate drop-only=true ! video/x-raw")
+    assert "avdec" not in tail and "videoconvert" not in tail
+    assert "vapostproc name=rotate add-borders=true" in camera._decode_tail(rotate=True)
+
+
+def test_gpu_decoding_is_off_when_asked_and_when_the_elements_are_not_there(monkeypatch):
+    devices.gpu_decoding.cache_clear()
+    try:
+        monkeypatch.setenv("PLUSONE_DECODER", "software")
+        assert devices.gpu_decoding() is False
+        devices.gpu_decoding.cache_clear()
+        monkeypatch.delenv("PLUSONE_DECODER")
+        monkeypatch.setattr(devices.Gst.ElementFactory, "find", lambda name: None)
+        assert devices.gpu_decoding() is False
+    finally:
+        devices.gpu_decoding.cache_clear()
+
+
+def present(monkeypatch, *names, gpu=False):
+    """Only these GStreamer elements are there, and the GPU decoding is (or not)."""
+    monkeypatch.setattr(devices, "Gst", types.SimpleNamespace(
+        init=lambda argv: None, ElementFactory=types.SimpleNamespace(find=lambda name: name in names or None)))
+    monkeypatch.setattr(devices, "gpu_decoding", lambda: gpu)
+
+
+def test_the_decode_chain_by_codec_and_decoder(monkeypatch):
+    camera = devices.Camera.__new__(devices.Camera)
+    camera.decoder, camera.out = "avdec_h264", "video/x-raw,format=YUY2"
+    end = ("! videorate drop-only=true ! video/x-raw,format=YUY2 ! appsink name=decoded emit-signals=true "
+           "sync=false max-buffers=2 drop=true")
+    present(monkeypatch, "vah265dec", gpu=True)
+    assert camera._decode_tail(rotate=True) == f"h264parse ! vah264dec ! vapostproc name=rotate add-borders=true {end}"
+    assert camera._decode_tail(codec="h264") == f"h264parse ! vah264dec ! vapostproc add-borders=true {end}"
+    assert camera._decode_tail(rotate=True, codec="hevc") == \
+        f"h265parse ! vah265dec ! vapostproc name=rotate add-borders=true {end}"
+    # The GPU decodes H.264 only: H.265 goes in software if it can.
+    present(monkeypatch, "avdec_h265", gpu=True)
+    assert camera._decode_tail(rotate=True, codec="hevc") == (
+        f"h265parse ! avdec_h265 output-corrupt=false ! videoflip name=rotate method=none ! videoconvert "
+        f"! videoscale add-borders=true {end}")
+    present(monkeypatch, "avdec_h265", gpu=False)
+    assert camera._decode_tail(codec="hevc") == (
+        f"h265parse ! avdec_h265 output-corrupt=false ! videoconvert ! videoscale add-borders=true {end}")
+    assert camera._decode_tail(rotate=True) == (
+        f"h264parse ! avdec_h264 output-corrupt=false ! videoflip name=rotate method=none ! videoconvert "
+        f"! videoscale add-borders=true {end}")
+    camera.decoder = "openh264dec"
+    assert camera._decode_tail().startswith("h264parse ! openh264dec ! videoconvert")
+
+
+def test_the_pc_offers_the_codecs_it_can_decode(monkeypatch):
+    monkeypatch.delenv("PLUSONE_CODEC", raising=False)
+    present(monkeypatch, "vah265dec", gpu=True)
+    assert devices.camera_codecs() == ["hevc", "h264"]
+    present(monkeypatch, "vah265dec", gpu=False)  # no VA-API H.264 here: not the GPU's H.265 either
+    assert devices.camera_codecs() == ["h264"]
+    present(monkeypatch, "avdec_h265", gpu=False)
+    assert devices.camera_codecs() == ["hevc", "h264"]
+    present(monkeypatch, "avdec_h265", gpu=True)
+    assert devices.camera_codecs() == ["hevc", "h264"]
+    present(monkeypatch, "avdec_h264")
+    assert devices.camera_codecs() == ["h264"]
+    present(monkeypatch)
+    assert devices.camera_codecs() == ["h264"]  # H.264 always
+    present(monkeypatch, "vah265dec", "avdec_h265", gpu=True)
+    monkeypatch.setenv("PLUSONE_CODEC", "h264")
+    assert devices.camera_codecs() == ["h264"]
+    monkeypatch.setenv("PLUSONE_CODEC", " H264 ")
+    assert devices.camera_codecs() == ["h264"]
+    monkeypatch.setenv("PLUSONE_CODEC", "hevc")
+    assert devices.camera_codecs() == ["hevc", "h264"]
+
+
+def test_the_request_over_the_link_carries_the_codecs_offered(monkeypatch):
+    monkeypatch.delenv("PLUSONE_CAMERA", raising=False)
+    tablet = channel_link(2, {"type": "camera-link", "codec": "hevc"})
+    monkeypatch.setattr(devices.channels, "connect", lambda app_id, kind: tablet)
+    ready = []
+    receiver = FakeLinkReceiver()
+    receiver.offered = ["hevc", "h264"]
+    feed = devices.Feed({"type": "camera"}, lambda: ([], "a1b2"), FakeReceiver, lambda: ready.append(1),
+                        lambda reason: None, by_link=lambda use: receiver)
+    feed.start()
+    assert spin(lambda: ready)
+    sent = tablet.control.sent[0]
+    assert sent["codecs"] == ["hevc", "h264"] and sent["transport"] == "link" and "sdp" not in sent
+    assert receiver.reply["codec"] == "hevc"
+    feed.stop()
+    feed._thread.join(5)
+
+
+def test_a_session_whose_answer_names_a_codec_not_offered_fails_and_is_made_again(monkeypatch):
+    monkeypatch.setattr(devices, "RETRY", 0.05)
+    monkeypatch.setenv("PLUSONE_CAMERA", "link")
+    tries = []
+
+    def connect(app_id, kind):
+        tries.append(1)
+        return channel_link(2, {"type": "camera-link", "codec": "vp8"})
+    monkeypatch.setattr(devices.channels, "connect", connect)
+    problems, receivers = [], []
+
+    def by_link(use):
+        receivers.append(camlink.LinkReceiver(None, use, "fakesink", lambda chain: None, offered=["hevc", "h264"]))
+        return receivers[-1]
+    feed = devices.Feed({"type": "camera"}, lambda: ([], "a1b2"), FakeReceiver, lambda: None, problems.append,
+                        by_link=by_link)
+    feed.start()
+    assert spin(lambda: len(tries) >= 2)
+    assert problems and problems[0] == "away"  # as any session that could not be made
+    feed.stop()
+    feed._thread.join(5)
+    assert len(receivers) >= 2 and all(r.pipeline is None for r in receivers)
+
+
+# -- the devices exist only while the tablet answers (presence.py, docs/PRESENCE.md) ---------------
+
+class FakePresence:
+    def __init__(self, present=False):
+        self.present = present
+        self.calls = []
+
+    def want(self, wanted):
+        self.calls.append(("want", wanted))
+
+    def retarget(self):
+        self.calls.append(("retarget",))
+
+    def stop(self):
+        self.calls.append(("stop",))
+
+
+class FakeWriter:
+    """Gst.parse_launch's pipeline, as the camera uses it."""
+
+    def __init__(self, description):
+        self.description = description
+        self.state = None
+        self.frames = types.SimpleNamespace(emit=lambda signal, buffer: None)
+        self.bus = types.SimpleNamespace(add_signal_watch=lambda: None, remove_signal_watch=lambda: None,
+                                         connect=lambda *args: None)
+
+    def get_bus(self):
+        return self.bus
+
+    def set_state(self, state):
+        self.state = state
+        return devices.Gst.StateChangeReturn.SUCCESS
+
+    def get_state(self, timeout):
+        return None
+
+    def get_by_name(self, name):
+        return self.frames
+
+
+class FakeOpened:
+    def __init__(self, path, on_change):
+        self.path, self.on_change = path, on_change
+        self.count = self.baseline = 0
+        self.closed = False
+
+    def started(self):
+        self.baseline = self.count
+
+    def drain(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class FakeLoopback:
+    """loopback.Loopback, its control node in a fake module."""
+
+    control = "/dev/v4l2loopback"
+
+    def __init__(self, usable=True, first=7):
+        self._usable, self.next = usable, first
+        self.calls, self.busy = [], set()
+
+    def usable(self):
+        return self._usable
+
+    def add(self, label, exclusive_caps=True):
+        self.calls.append(("add", label))
+        number, self.next = self.next, self.next + 1
+        return number
+
+    def remove(self, number):
+        self.calls.append(("remove", number))
+        if number in self.busy:
+            raise OSError(16, "busy")
+
+
+@pytest.fixture
+def camera_world(monkeypatch):
+    """A camera whose GStreamer, v4l2 devices and control node are fakes."""
+    world = types.SimpleNamespace(existing=[], writers=[], opened=[], logged=[])
+    monkeypatch.setattr(devices, "webrtc", lambda: object())
+    monkeypatch.setattr(devices, "h264_decoder", lambda: "avdec_h264")
+    monkeypatch.setattr(devices, "camera_devices", lambda: list(world.existing))
+    monkeypatch.setattr(devices, "holders", lambda path: 0)
+    monkeypatch.setattr(devices, "holder_names", lambda paths: ["Chrome"])
+    monkeypatch.setattr(devices.loopback, "wait_for_node", lambda path, timeout=1.5: True)
+    monkeypatch.setattr(devices, "_said", set())
+    monkeypatch.setattr(devices, "log", lambda *parts: world.logged.append(" ".join(str(p) for p in parts)))
+
+    def launch(description):
+        world.writers.append(FakeWriter(description))
+        return world.writers[-1]
+    monkeypatch.setattr(devices.Gst, "parse_launch", launch)
+
+    def opened(path, on_change):
+        world.opened.append(FakeOpened(path, on_change))
+        return world.opened[-1]
+    monkeypatch.setattr(devices, "Opened", opened)
+    app = FakeApp()
+    app.settings = types.SimpleNamespace(camera_quality="720p", camera_facing="front")
+    camera = devices.Camera(app)
+    camera.loopback = FakeLoopback()
+    camera.presence = FakePresence()
+    world.camera, world.control, world.presence = camera, camera.loopback, camera.presence
+    yield world
+    camera.disable()
+
+
+def test_the_camera_makes_its_device_only_once_the_tablet_answers(camera_world):
+    camera, control = camera_world.camera, camera_world.control
+    camera.enable()
+    assert camera.state == "waiting" and control.calls == [] and camera.writers == []  # on, and nothing made
+    camera_world.presence.present = True
+    camera.presence_changed(True)
+    assert control.calls == [("add", devices.CAMERA_LABEL)]  # one device, with the label programs list
+    assert len(camera.writers) == 1 and "device=/dev/video7" in camera_world.writers[0].description
+    assert camera.state == "ready" and camera.paths == ["/dev/video7"]
+    camera.enable()  # asked again with every change of the app: nothing more is made
+    assert control.calls == [("add", devices.CAMERA_LABEL)]
+
+
+def test_the_camera_goes_with_the_tablet_when_no_program_reads_it(camera_world):
+    camera, control = camera_world.camera, camera_world.control
+    camera_world.presence.present = True
+    camera.enable()
+    assert camera.state == "ready"
+    camera_world.presence.present = False
+    camera.presence_changed(False)
+    assert control.calls[-1] == ("remove", 7) and camera.writers == [] and camera.state == "waiting"
+    assert camera_world.writers[0].state == devices.Gst.State.NULL  # closed before it is removed
+    camera_world.presence.present = True
+    camera.presence_changed(True)  # back: a device again
+    assert control.calls[-1] == ("add", devices.CAMERA_LABEL) and camera.state == "ready"
+
+
+def test_the_device_stays_while_a_program_reads_it_and_goes_when_it_lets_go(camera_world):
+    camera, control = camera_world.camera, camera_world.control
+    camera_world.presence.present = True
+    camera.enable()
+    reader = camera_world.opened[0]
+    reader.count = reader.baseline + 1  # a program opened it
+    camera_world.presence.present = False
+    camera.presence_changed(False)
+    assert ("remove", 7) not in control.calls and len(camera.writers) == 1  # still fed: frozen, then black
+    assert camera._down_pending
+    reader.count = reader.baseline  # it let go
+    camera._opened(0)
+    assert spin(lambda: camera.writers == [])
+    assert control.calls[-1] == ("remove", 7) and camera.state == "waiting"
+
+
+def test_the_tablet_back_while_the_device_stayed_keeps_it(camera_world):
+    camera, control = camera_world.camera, camera_world.control
+    camera_world.presence.present = True
+    camera.enable()
+    reader = camera_world.opened[0]
+    reader.count = reader.baseline + 1
+    camera_world.presence.present = False
+    camera.presence_changed(False)
+    camera_world.presence.present = True
+    camera.presence_changed(True)
+    assert not camera._down_pending
+    reader.count = reader.baseline
+    camera._opened(0)
+    spin(lambda: False, timeout=0.05)
+    assert control.calls == [("add", devices.CAMERA_LABEL)] and len(camera.writers) == 1
+
+
+def test_switching_it_off_removes_the_device(camera_world):
+    camera, control = camera_world.camera, camera_world.control
+    camera_world.presence.present = True
+    camera.enable()
+    camera.disable()
+    assert control.calls[-1] == ("remove", 7) and camera.state == "off" and camera.paths == []
+    camera.presence_changed(True)  # off: a late word of the tablet's makes nothing
+    assert control.calls.count(("add", devices.CAMERA_LABEL)) == 1
+
+
+def test_a_device_a_program_still_has_open_when_switched_off_goes_when_it_lets_go(camera_world):
+    camera, control = camera_world.camera, camera_world.control
+    camera_world.presence.present = True
+    camera.enable()
+    control.busy.add(7)
+    camera.disable()  # nothing writes to it any more, and a program has it open
+    assert "/dev/video7" in camera._orphans
+    watch = camera_world.opened[-1]
+    control.busy.clear()
+    watch.on_change(0)  # its last reader closed
+    assert spin(lambda: control.calls[-1] == ("remove", 7) and not camera._orphans)
+    assert watch.closed
+
+
+def test_a_device_left_by_a_crashed_run_is_removed_and_one_made(camera_world):
+    camera, control = camera_world.camera, camera_world.control
+    camera_world.existing = ["/dev/video4"]
+    camera_world.presence.present = True
+    camera.enable()
+    assert control.calls == [("remove", 4), ("add", devices.CAMERA_LABEL)]  # one device, not two
+
+
+def test_a_left_device_a_program_has_open_is_written_to_not_doubled(camera_world):
+    camera, control = camera_world.camera, camera_world.control
+    camera_world.existing = ["/dev/video4", "/dev/video5"]
+    control.busy.update({4, 5})
+    camera_world.presence.present = True
+    camera.enable()
+    assert ("add", devices.CAMERA_LABEL) not in control.calls and camera.paths == ["/dev/video4"]
+    assert "/dev/video5" in camera._orphans  # the other goes when its readers do
+
+
+def test_without_the_control_node_the_devices_of_the_modules_options_are_written_to(camera_world, monkeypatch):
+    camera, control = camera_world.camera, camera_world.control
+    control._usable = False
+    monkeypatch.setattr(devices.os.path, "exists", lambda path: True)
+    camera_world.existing = ["/dev/video4", "/dev/video5"]
+    camera.enable()
+    assert camera.state == "waiting" and camera.writers == []  # (only while the tablet answers)
+    camera_world.presence.present = True
+    camera.presence_changed(True)
+    assert len(camera.writers) == 2 and control.calls == []  # both fed, none made
+    camera_world.presence.present = False
+    camera.presence_changed(False)
+    assert camera.writers == [] and control.calls == []  # their writers close; the devices are the module's
+    said = [line for line in camera_world.logged if "control is not available" in line]
+    camera.enable()
+    camera.enable()
+    assert len(said) == 1 and len([line for line in camera_world.logged if "control is not available" in line]) == 1
+    assert "udev rule is missing" in said[0] and "sudo" not in said[0] and "modprobe" not in said[0]
+
+
+def test_no_control_and_no_device_says_what_is_missing(camera_world, monkeypatch):
+    camera, control = camera_world.camera, camera_world.control
+    control._usable = False
+    monkeypatch.setattr(devices.os.path, "isdir", lambda path: True)
+    camera.enable()
+    assert camera.state == "reload"  # the module is loaded with other settings
+    monkeypatch.setattr(devices.os.path, "isdir", lambda path: False)
+    camera.enable()
+    assert camera.state == "setup"
+
+
+def test_no_text_tells_the_user_to_run_a_command():
+    from plusone import gui, i18n
+    for kind in ("camera", "microphone", "speakers"):
+        for state in ("setup", "reload", "waiting", "away", "ready"):
+            assert "sudo" not in gui.device_status(kind, state) and "modprobe" not in gui.device_status(kind, state)
+    assert not any("sudo" in key or "modprobe" in key for key in i18n._IT)
+    assert gui.device_status("camera", "waiting") and gui.device_status("microphone", "waiting")
+    assert gui.device_status("speakers", "waiting")
+
+
+class Node(devices.AudioDevice):
+    """An audio device with PipeWire's tools faked."""
+    NAME, CLASS, DESCRIPTION = "plusone_test", "Audio/Source/Virtual", "Test"
+    NEEDS = "cryptography"
+
+    def ours(self, link):
+        return link[0].startswith("plusone_test:")
+
+    def users_of(self, objects):
+        return []
+
+    def begin(self):
+        pass
+
+    def end(self):
+        pass
+
+
+@pytest.fixture
+def audio_world(monkeypatch):
+    world = types.SimpleNamespace(ran=[], watched=0)
+    monkeypatch.setattr(devices.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(devices.shutil, "which", lambda tool: "/usr/bin/" + tool)
+    monkeypatch.setattr(devices, "unload_stale", lambda name: None)
+
+    def run(args, **kwargs):
+        world.ran.append(args[1:3])
+        return types.SimpleNamespace(stdout="42\n")
+    monkeypatch.setattr(devices.subprocess, "run", run)
+
+    def watch_links(self):
+        world.watched += 1
+        self.watch = types.SimpleNamespace(force_exit=lambda: None)
+    monkeypatch.setattr(devices.AudioDevice, "_watch_links", watch_links)
+    node = Node(FakeApp(), "microphone")
+    node.presence = FakePresence()
+    world.node = node
+    return world
+
+
+def test_the_node_is_made_only_once_the_tablet_answers(audio_world):
+    node = audio_world.node
+    node.enable()
+    assert node.state == "waiting" and node.module is None and audio_world.ran == []  # on, and no node
+    node.presence.present = True
+    node.presence_changed(True)
+    assert audio_world.ran == [["load-module", "module-null-sink"]] and node.module == "42"
+    assert node.state == "ready"
+    node.enable()
+    assert len(audio_world.ran) == 1  # (not made twice)
+
+
+def test_the_node_is_unloaded_when_the_tablet_stops_answering(audio_world):
+    node = audio_world.node
+    node.presence.present = True
+    node.enable()
+    node.presence.present = False
+    node.presence_changed(False)
+    assert audio_world.ran[-1] == ["unload-module", "42"] and node.module is None and node.state == "waiting"
+    assert node._on  # the switch is still on: it comes back with the tablet
+    node.presence.present = True
+    node.presence_changed(True)
+    assert node.module == "42" and node.state == "ready"
+
+
+def test_the_node_stays_while_a_program_is_linked_to_it(audio_world):
+    node = audio_world.node
+    node.presence.present = True
+    node.enable()
+    devices.counted(node.links, "+", ("plusone_test:capture_MONO", "app:input_MONO"))
+    node.presence.present = False
+    node.presence_changed(False)
+    assert node.module == "42" and node._leave_pending  # nothing unloaded under the program
+    # The program lets go: pw-link says so, and the node goes.
+    node._parser = devices.LinkParser()
+    stream = types.SimpleNamespace(read_line_finish_utf8=lambda result: ("-   plusone_test:capture_MONO -> app:input_MONO", 0),
+                                   read_line_async=lambda *args: None)
+    node._line(stream, None, node.watch)
+    assert audio_world.ran[-1] == ["unload-module", "42"] and node.module is None and node.state == "waiting"
+
+
+def test_the_node_stays_when_the_tablet_is_back_before_the_program_lets_go(audio_world):
+    node = audio_world.node
+    node.presence.present = True
+    node.enable()
+    devices.counted(node.links, "+", ("plusone_test:capture_MONO", "app:input_MONO"))
+    node.presence.present = False
+    node.presence_changed(False)
+    node.presence.present = True
+    node.presence_changed(True)
+    assert not node._leave_pending and node.module == "42"
+    assert [call for call in audio_world.ran if call[0] == "unload-module"] == []
+
+
+def test_the_speakers_are_the_output_again_when_the_tablet_comes_back(audio_world, tmp_path, monkeypatch):
+    monkeypatch.setattr(devices.Speakers, "WAS_OUTPUT", str(tmp_path / "speakers-were-the-output"))
+    default, made = ["plusone_speakers"], []
+    monkeypatch.setattr(devices, "default_sink", lambda: default[0])
+    monkeypatch.setattr(devices, "make_default_sink", made.append)
+    monkeypatch.setattr(devices.BluetoothAudio, "hold", lambda self: None)
+    monkeypatch.setattr(devices.BluetoothAudio, "release", lambda self: None)
+    speakers = devices.Speakers(FakeApp())
+    speakers.presence = FakePresence(True)
+    speakers.enable()
+    assert speakers.module == "42"
+    speakers.presence.present = False
+    speakers.presence_changed(False)  # gone with the tablet: the PC's sound is its own again
+    assert speakers.module is None and speakers.state == "waiting"
+    default[0] = "alsa_output.pci"
+    speakers.presence.present = True
+    speakers.presence_changed(True)
+    assert speakers.module == "42" and made == ["plusone_speakers"]  # and the tablet's again
+
+
+def test_devices_probe_the_tablet_while_any_of_them_is_on():
+    one = types.SimpleNamespace(fingerprint="aa" * 32)
+    app = types.SimpleNamespace(settings=types.SimpleNamespace(camera=False, microphone=False, speakers=False),
+                                tablets=types.SimpleNamespace(active=lambda: one, addresses=lambda t: [("10.0.0.2", 1)]),
+                                paths=types.SimpleNamespace(path=lambda device: None))
+    manager = devices.Devices.__new__(devices.Devices)
+    manager.app, manager.tablet = app, None
+    manager.presence = FakePresence()
+    gone = types.SimpleNamespace(enable=lambda: None, disable=lambda: None, renew=lambda: None)
+    manager.camera = manager.microphone = manager.speakers = gone
+    manager.apply()
+    assert manager.presence.calls == [("retarget",), ("want", False)]  # nothing on: nothing asked
+    manager.presence.calls.clear()
+    app.settings.microphone = True
+    manager.apply()
+    assert manager.presence.calls == [("want", True)]
+    manager.presence.calls.clear()
+    app.tablets.active = lambda: types.SimpleNamespace(fingerprint="bb" * 32)  # another tablet in use
+    manager.apply()
+    assert manager.presence.calls == [("retarget",), ("want", True)]
+    app.settings.microphone = False
+    manager.apply()
+    assert manager.presence.calls[-1] == ("want", False)
+    manager.shutdown()
+    assert manager.presence.calls[-1] == ("stop",)
+
+
+def test_the_tablets_word_reaches_the_three_devices():
+    told = []
+    manager = devices.Devices.__new__(devices.Devices)
+    for name in ("camera", "microphone", "speakers"):
+        setattr(manager, name, types.SimpleNamespace(presence_changed=lambda present, name=name: told.append((name, present))))
+    manager._presence_changed(True)
+    assert told == [("camera", True), ("microphone", True), ("speakers", True)]

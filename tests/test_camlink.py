@@ -317,12 +317,26 @@ def decoder_name():
     return devices.h264_decoder() if Gst.ElementFactory.find("x264enc") else None
 
 
-def encoded_frames(count):
-    """H.264 Annex B access units [(key, bytes)] of a test picture, key frames each 15."""
+ENCODERS = {
+    "h264": ["x264enc tune=zerolatency key-int-max=15 bframes=0 ! h264parse config-interval=-1"],
+    "hevc": ["x265enc tune=zerolatency key-int-max=15 option-string=bframes=0 speed-preset=ultrafast ! h265parse config-interval=-1",
+             "vah265lpenc key-int-max=15 b-frames=0 ! h265parse config-interval=-1"],
+}
+
+
+def encoded_frames(count, codec="h264", width=320, height=240):
+    """Annex B access units [(key, bytes)] of a test picture, key frames each 15; None
+    where no encoder of the codec is here."""
+    Gst.init(None)
+    for encoder in ENCODERS[codec]:
+        if all(Gst.ElementFactory.find(name.split()[0]) for name in encoder.split("!")):
+            break
+    else:
+        return None
+    caps = "video/x-h265" if codec == "hevc" else "video/x-h264"
     pipeline = Gst.parse_launch(
-        f"videotestsrc num-buffers={count} ! video/x-raw,width=320,height=240,framerate=30/1 "
-        f"! x264enc tune=zerolatency key-int-max=15 bframes=0 ! h264parse "
-        f"! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=out sync=false")
+        f"videotestsrc num-buffers={count} ! video/x-raw,width={width},height={height},framerate=30/1,format=I420 "
+        f"! {encoder} ! {caps},stream-format=byte-stream,alignment=au ! appsink name=out sync=false")
     sink = pipeline.get_by_name("out")
     pipeline.set_state(Gst.State.PLAYING)
     frames = []
@@ -411,7 +425,8 @@ def test_encoded_frames_cut_into_pieces_are_decoded():
         receiver.close()
 
 
-def test_the_answers_rotation_turns_the_decoded_picture():
+def test_the_answers_rotation_turns_the_decoded_picture(monkeypatch):
+    monkeypatch.setattr(devices, "gpu_decoding", lambda: False)  # this one is the software chain's (videoflip)
     Gst.init(None)
     decoder = decoder_name()
     if decoder is None:
@@ -436,13 +451,13 @@ def test_the_answers_rotation_turns_the_decoded_picture():
                                    (180, "rotate-180", (64, 32)), (270, "counterclockwise", (32, 64)),
                                    (45, "none", (64, 32))):
         sizes = []
-        receiver = camlink.LinkReceiver(None, "ab12cd34", tail, lambda chain: None)
+        receiver = camlink.LinkReceiver(
+            None, "ab12cd34", tail, lambda chain: chain.get_by_name("decoded").connect("new-sample", decoded))
         try:
             def decoded(sink):
                 structure = sink.emit("pull-sample").get_caps().get_structure(0)
                 sizes.append((structure.get_value("width"), structure.get_value("height")))
                 return Gst.FlowReturn.OK
-            receiver.pipeline.get_by_name("decoded").connect("new-sample", decoded)
             receiver.answer({"type": "camera-link"} if rotation is None else {"type": "camera-link", "rotation": rotation})
             assert receiver._rotate.get_property("method").value_nick == method
             receiver._decode(camlink.Frame(0, True, 0, data))
@@ -461,3 +476,157 @@ def test_a_reader_thread_ends_with_the_session():
     thread.join(5)
     assert not thread.is_alive()
     assert json.dumps(receiver.losses())  # still answers after the end
+
+
+def test_the_answers_rotation_turns_the_picture_in_the_gpu_too():
+    """The same through vapostproc, where the GPU decodes: skipped where it cannot."""
+    Gst.init(None)
+    if not devices.gpu_decoding() or not Gst.ElementFactory.find("x264enc"):
+        pytest.skip("no VA-API decoding here, or no x264enc")
+    camera = devices.Camera.__new__(devices.Camera)
+    camera.decoder, camera.out = "vah264dec", "video/x-raw,format=YUY2"
+    tail = camera._decode_tail(rotate=True)
+    assert "vapostproc name=rotate" in tail and "videoflip" not in tail
+    stream = Gst.parse_launch("videotestsrc num-buffers=1 ! video/x-raw,width=256,height=128,framerate=30/1,format=I420 "
+                              "! x264enc tune=zerolatency ! video/x-h264,profile=high ! h264parse "
+                              "! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=out sync=false")
+    stream.set_state(Gst.State.PLAYING)
+    sample = stream.get_by_name("out").emit("try-pull-sample", 5 * Gst.SECOND)
+    stream.set_state(Gst.State.NULL)
+    buffer = sample.get_buffer()
+    ok, info = buffer.map(Gst.MapFlags.READ)
+    data = bytes(info.data)
+    buffer.unmap(info)
+    for rotation, size in ((None, (256, 128)), (90, (128, 256)), (180, (256, 128)), (270, (128, 256))):
+        sizes = []
+        receiver = camlink.LinkReceiver(
+            None, "ab12cd34", tail, lambda chain: chain.get_by_name("decoded").connect("new-sample", decoded))
+        try:
+            def decoded(sink):
+                structure = sink.emit("pull-sample").get_caps().get_structure(0)
+                sizes.append((structure.get_value("width"), structure.get_value("height")))
+                return Gst.FlowReturn.OK
+            receiver.answer({"type": "camera-link"} if rotation is None else {"type": "camera-link", "rotation": rotation})
+            receiver._decode(camlink.Frame(0, True, 0, data))
+            receiver._source.emit("end-of-stream")
+            assert wait_for(lambda: sizes) and sizes[0] == size, (rotation, sizes)
+        finally:
+            receiver.close()
+
+
+def answers(codec=None, **more):
+    return dict({"type": "camera-link"}, **({"codec": codec} if codec else {}), **more)
+
+
+def test_the_answers_codec_is_one_the_pc_offered():
+    for offered, codec, caps in ((["hevc", "h264"], "hevc", "video/x-h265"), (["hevc", "h264"], "h264", "video/x-h264"),
+                                 (["hevc", "h264"], None, "video/x-h264"),  # missing: H.264
+                                 (["h264"], "h264", "video/x-h264")):
+        chains = []
+        receiver = camlink.LinkReceiver(None, "ab12cd34", "fakesink", chains.append, offered=offered)
+        try:
+            assert receiver.pipeline is None  # built by the answer: the codec is known then
+            receiver.answer(answers(codec))
+            assert chains == [receiver.pipeline] and receiver.codec == (codec or "h264")
+            assert caps in receiver._source.get_property("caps").to_string()
+        finally:
+            receiver.close()
+    for offered, codec in ((["h264"], "hevc"),  # not offered
+                           (["hevc", "h264"], "vp8"), (["hevc", "h264"], "av1"), (["hevc"], "h264")):
+        chains = []
+        receiver = camlink.LinkReceiver(None, "ab12cd34", "fakesink", chains.append, offered=offered)
+        try:
+            with pytest.raises(ValueError):
+                receiver.answer(answers(codec))
+            assert chains == [] and receiver.pipeline is None
+        finally:
+            receiver.close()
+    receiver = camlink.LinkReceiver(None, "ab12cd34", "fakesink", lambda chain: None)
+    try:
+        with pytest.raises(ValueError):
+            receiver.answer(answers("hevc"))  # the default offer is H.264 only
+    finally:
+        receiver.close()
+
+
+def test_the_decode_chain_is_made_for_the_answers_codec():
+    asked = []
+    receiver = camlink.LinkReceiver(None, "ab12cd34", lambda codec: asked.append(codec) or "fakesink",
+                                    lambda chain: None, offered=["hevc", "h264"])
+    try:
+        receiver.answer(answers("hevc"))
+        assert asked == ["hevc"]
+    finally:
+        receiver.close()
+
+
+def test_frames_that_came_before_the_answer_wait_for_it_and_go_in_order():
+    tail = "identity ! appsink name=decoded emit-signals=true sync=false max-buffers=200"
+    got = []
+
+    def chain(pipeline):
+        def pulled(sink):
+            got.append(sink.emit("pull-sample").get_buffer().pts)
+            return Gst.FlowReturn.OK
+        pipeline.get_by_name("decoded").connect("new-sample", pulled)
+    receiver = camlink.LinkReceiver(None, "ab12cd34", tail, chain)
+    try:
+        receiver.attach(FakeChannel([whole(n, key=n == 0, captured=n * 1000) for n in range(camlink.EARLY + 5)]))
+        assert got == [] and len(receiver._early) == camlink.EARLY  # the oldest five went
+        receiver.answer(answers("h264"))
+        assert wait_for(lambda: len(got) == camlink.EARLY)
+        assert got == [n * 1000 for n in range(5, camlink.EARLY + 5)]  # what was kept: the oldest five went
+        assert not receiver._early
+        receiver._decode(camlink.Frame(99, False, 99 * 1000, b"x"))  # and the ones after go on
+        assert wait_for(lambda: len(got) == camlink.EARLY + 1) and got[-1] == 99 * 1000
+    finally:
+        receiver.close()
+
+
+def hevc_chain(monkeypatch, gpu):
+    """The tail's function for HEVC on the GPU (vah265dec, vapostproc) or in software
+    (avdec_h265), or a skip where this PC lacks it."""
+    Gst.init(None)
+    if gpu and not devices.hevc_gpu():
+        pytest.skip("no VA-API H.265 decoding here")
+    if not gpu:
+        monkeypatch.setattr(devices, "hevc_gpu", lambda: False)
+        if not Gst.ElementFactory.find("avdec_h265"):
+            pytest.skip("no avdec_h265")
+    camera = devices.Camera.__new__(devices.Camera)
+    camera.decoder, camera.out = "avdec_h264", "video/x-raw,format=YUY2"
+    tail = camera._decode_tail(rotate=True, codec="hevc")
+    assert ("vah265dec ! vapostproc name=rotate" in tail) == gpu and ("avdec_h265" in tail) == (not gpu)
+    return lambda codec: camera._decode_tail(rotate=True, codec=codec)
+
+
+@pytest.mark.parametrize("gpu", [True, False], ids=["gpu", "software"])
+def test_an_hevc_stream_is_decoded_and_turned_by_the_chain_this_pc_has(monkeypatch, gpu):
+    tail = hevc_chain(monkeypatch, gpu)
+    frames = encoded_frames(20, "hevc", 256, 128)
+    if frames is None:
+        pytest.skip("no H.265 encoder")
+    assert frames[0][0] and b"\x00\x00\x00\x01" in frames[0][1][:8]  # Annex B, a key frame first
+    messages = cut(frames)
+    for rotation, size in ((None, (256, 128)), (90, (128, 256)), (270, (128, 256)), (180, (256, 128))):
+        sizes = []
+
+        def chain(pipeline):
+            def pulled(sink):
+                structure = sink.emit("pull-sample").get_caps().get_structure(0)
+                sizes.append((structure.get_value("width"), structure.get_value("height")))
+                return Gst.FlowReturn.OK
+            pipeline.get_by_name("decoded").connect("new-sample", pulled)
+        receiver = camlink.LinkReceiver(None, "ab12cd34", tail, chain, offered=["hevc", "h264"])
+        try:
+            first = [m for m in messages if PIECE.unpack_from(m)[1] == 0]
+            for message in first:  # the key frame beats the answer
+                receiver._piece(message)
+            receiver.answer(answers("hevc", **({} if rotation is None else {"rotation": rotation})))
+            receiver.run(FakeChannel(messages[len(first):]))
+            receiver._source.emit("end-of-stream")
+            assert wait_for(lambda: len(sizes) >= 15), (rotation, len(sizes))
+            assert set(sizes) == {size}, rotation
+            assert receiver.asked == 0 and receiver.codec == "hevc"
+        finally:
+            receiver.close()

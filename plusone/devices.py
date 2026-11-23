@@ -10,6 +10,7 @@ when the program does.
 """
 import collections
 import ctypes
+import errno
 import functools
 import importlib.util
 import glob
@@ -30,7 +31,7 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst  # noqa: E402
 
-from . import camlink, link, log, once  # noqa: E402
+from . import camlink, link, log, loopback, miclink, once, presence  # noqa: E402
 from .link import channels  # noqa: E402
 
 CAMERA_LABEL = "Plus One tablet camera"  # data/plus-one-camera-options.conf
@@ -87,6 +88,8 @@ PLAIN_LEVEL = "volume volume=2.0"  # +6 dB
 # Software first: little work at these sizes, and decodebin's pick (NVIDIA's,
 # here) held the whole pipeline still until the tablet's first frame.
 H264_DECODERS = ("avdec_h264", "openh264dec", "vah264dec")
+# The states in which no program can be using the device (a settled use is ignored there).
+INACTIVE = ("off", "setup", "reload", "webrtc", "decoder", "waiting")
 
 
 @functools.lru_cache(maxsize=None)
@@ -215,6 +218,42 @@ def h264_decoder():
     return next((name for name in H264_DECODERS if Gst.ElementFactory.find(name)), None)
 
 
+@functools.lru_cache(maxsize=None)
+def gpu_decoding():
+    """Whether the picture is decoded, turned, converted and scaled on the integrated GPU (VA-API:
+    vah264dec and vapostproc), as it is wherever it can be: at 1080p the software chain costs a core
+    (12 ms a frame), and a PC with other work to do fell behind its 30 pictures a second, the delay
+    growing to seconds; the GPU's costs a thirtieth of that, in the power of a low-power engine.
+    PLUSONE_DECODER=software keeps the software chain."""
+    if os.environ.get("PLUSONE_DECODER") == "software":
+        return False
+    Gst.init(None)
+    if not (Gst.ElementFactory.find("vah264dec") and Gst.ElementFactory.find("vapostproc")):
+        return False
+    decoder = Gst.ElementFactory.make("vah264dec")  # the device opened: a missing or refusing one is found out here
+    if decoder is None:
+        return False
+    ready = decoder.set_state(Gst.State.READY) != Gst.StateChangeReturn.FAILURE
+    decoder.set_state(Gst.State.NULL)  # (disposed in READY, GStreamer complains)
+    return ready
+
+
+def hevc_gpu():
+    """Whether H.265 is decoded on the GPU too (gpu_decoding(), and vah265dec)."""
+    return gpu_decoding() and bool(Gst.ElementFactory.find("vah265dec"))
+
+
+def camera_codecs():
+    """The codecs this PC can decode the camera in, best first: the request's "codecs"
+    (docs/CAMERA-LINK.md). HEVC when the GPU (vah265dec) or avdec_h265 can; PLUSONE_CODEC=h264
+    offers only H.264 (as the display's offered_codecs, media.py)."""
+    Gst.init(None)
+    if os.environ.get("PLUSONE_CODEC", "").strip().lower() != "h264" and (
+            hevc_gpu() or Gst.ElementFactory.find("avdec_h265")):
+        return ["hevc", "h264"]
+    return ["h264"]
+
+
 def webrtc():
     """rtc.py, or None if this PC lacks WebRTC's pieces (webrtcbin, libnice,
     the GstWebRTC bindings): the devices then say what is missing."""
@@ -226,13 +265,14 @@ def webrtc():
     return rtc if Gst.ElementFactory.find("webrtcbin") and Gst.ElementFactory.find("nicesrc") else None
 
 
-def camera_over_link(tablet):
-    """Whether the camera goes over the link's video channel (camlink.py,
-    docs/CAMERA-LINK.md) with this tablet (a channels.ChannelLink): when it
-    advertises "camera" at version 2 or more; PLUSONE_CAMERA=webrtc or =link
-    says otherwise. WebRTC where there is no link (plusone_link missing, or
-    the link of before)."""
-    mode = os.environ.get("PLUSONE_CAMERA", "")
+def over_link(tablet, kind):
+    """Whether a device ("camera": camlink.py, docs/CAMERA-LINK.md; "microphone":
+    miclink.py, docs/MIC-LINK.md) goes over the link's media channel with this
+    tablet (a channels.ChannelLink): when it advertises the feature of that name at
+    version 2 or more; PLUSONE_CAMERA / PLUSONE_MICROPHONE =webrtc or =link says
+    otherwise. WebRTC where there is no link (plusone_link missing, or the link of
+    before)."""
+    mode = os.environ.get(f"PLUSONE_{kind.upper()}", "")
     if mode == "webrtc" or channels.plusone_link is None or not isinstance(tablet, channels.ChannelLink):
         return False
     if mode == "link":
@@ -240,11 +280,19 @@ def camera_over_link(tablet):
     try:
         found = next((d for d in tablet.connection.devices() if d["id"] == tablet.device), {})
     except Exception as e:  # noqa: BLE001 - not told: WebRTC, which every tablet has
-        log("camera: the tablet's features are not known:", repr(e))
+        log(f"{kind}: the tablet's features are not known:", repr(e))
         return False
     features = found.get("features")
-    version = features.get("camera") if isinstance(features, dict) else None
+    version = features.get(kind) if isinstance(features, dict) else None
     return type(version) is int and version >= 2
+
+
+def camera_over_link(tablet):
+    return over_link(tablet, "camera")
+
+
+def microphone_over_link(tablet):
+    return over_link(tablet, "microphone")
 
 
 class Feed:
@@ -253,8 +301,9 @@ class Feed:
     rtc.Receiver (or pcm.PcmSender), whose offer goes over the paired link
     with the request; on_ready() once the app answered; on_problem(reason:
     "off", "permission", "background", "unavailable", "away"). by_link(use)
-    makes the camera's session over the link instead (camlink.LinkReceiver),
-    when camera_over_link() says so: no offer, the app answers "camera-link"."""
+    makes the camera's or the microphone's session over the link instead
+    (camlink.LinkReceiver, miclink.MicReceiver), when over_link() says so: no
+    offer, the app answers "camera-link" or "microphone-link"."""
 
     def __init__(self, request, where, receiver, on_ready, on_problem, by_link=None):
         # One use (a program took the device): what the tablet's Stop holds
@@ -320,8 +369,9 @@ class Feed:
                 receiver.use_link(tablet)  # its packets on the link's channels too
             if over_link:
                 # No offer: the app opens the media channel (to receiver, by this use) and answers.
-                reply = tablet.request(dict(self.request, transport="link"))
-                if reply.get("type") != "camera-link":
+                codecs = getattr(receiver, "offered", None)  # what this PC decodes, best first
+                reply = tablet.request(dict(self.request, transport="link", **({"codecs": codecs} if codecs else {})))
+                if reply.get("type") != f"{kind}-link":  # "camera-link", "microphone-link"
                     raise ValueError(f"the app answered {reply.get('type')!r}")
                 receiver.answer(reply)
                 log(f"{kind}: from the tablet, over the link")
@@ -365,7 +415,7 @@ class Feed:
     def _by_link(self, tablet):
         """The session over the link if this one goes that way, else None (WebRTC,
         also when the link's media channel cannot be served)."""
-        if self.by_link is None or not camera_over_link(tablet):
+        if self.by_link is None or not over_link(tablet, self.request["type"]):
             return None
         try:
             return self.by_link(self.request["use"])
@@ -391,7 +441,8 @@ class Feed:
                 raise TimeoutError(f"nothing from the tablet for {SILENT_FOR} s")
             if tuple(losses) != said:
                 said = tuple(losses)
-                log(f"{kind}: {received} packets, lost %d, asked again for %d, asked for %d key frames" % said)
+                words = getattr(receiver, "loss_text", "lost %d, asked again for %d, asked for %d key frames")
+                log(f"{kind}: {received} packets, {words}" % said)
 
         tablet.hold(until=lambda: not self._wanted.is_set(), check=flowing, tick=1.0)
 
@@ -484,9 +535,20 @@ def holder_names(paths):
     return sorted(names)
 
 
+_said = set()
+
+
+def said_once(line):
+    """line in the log, the first time only (a state that is asked about again and again)."""
+    if line not in _said:
+        _said.add(line)
+        log(line)
+
+
 def camera_devices():
-    """/dev/videoN of Plus One's v4l2loopback devices (data/plus-one-camera-options.conf):
-    the one for programs that read cameras themselves, and the one for PipeWire."""
+    """/dev/videoN of Plus One's v4l2loopback devices: the one it makes while the tablet answers
+    (loopback.py), or, left by a Plus One that did not end cleanly or an older package's options
+    (devices=2), the ones that were there."""
     found = []
     for entry in sorted(glob.glob("/sys/class/video4linux/video*")):
         try:
@@ -502,13 +564,16 @@ class Device:
     """What camera and microphone share: on and off with the switch, the
     tablet asked only while a program uses the device, and a state for the
     window: "off", "setup" (missing on this PC), "webrtc" (WebRTC missing on
-    this PC), "ready", "in use", or why
+    this PC), "waiting" (on, and the device not made: the tablet does not
+    answer, presence.py), "ready", "in use", or why
     the tablet did not give it ("away", "tablet-off", "tablet-permission"...)."""
 
     def __init__(self, app, kind):
         self.app = app
         self.kind = kind
         self.state = "off"
+        self.presence = None  # presence.Presence, shared (Devices): None, and the device is made at once
+        self._on = False  # the switch is on (enable() to disable())
         self.feed = None
         self.users = []  # the programs using it, by name, for the window
         self._in_use = False
@@ -530,6 +595,13 @@ class Device:
         tablet = self.app.tablets.active()
         return (self.app.tablets.targets(tablet), tablet.app_id) if tablet else None
 
+    def _present(self):
+        """Whether the tablet answers (presence.py)."""
+        return self.presence is None or self.presence.present
+
+    def presence_changed(self, present):
+        """The tablet began to answer, or stopped (on the main loop)."""
+
     def _problem(self, reason):
         """The tablet could not give it: "away", or the app's reason as "tablet-<reason>"."""
         state = reason if reason == "away" else "tablet-" + reason
@@ -544,7 +616,7 @@ class Device:
 
     def _settle(self, in_use):
         self._timer = None
-        if in_use == self._in_use or self.state in ("off", "setup", "reload", "webrtc", "decoder"):
+        if in_use == self._in_use or self.state in INACTIVE:
             return
         self._in_use = in_use
         if in_use:
@@ -577,7 +649,7 @@ class Device:
         if closed == self.gated:
             return
         self.gated = closed
-        if not self._in_use or self.state in ("off", "setup", "reload", "webrtc", "decoder"):
+        if not self._in_use or self.state in INACTIVE:
             return
         if closed:
             log(f"{self.kind}: paused, the desktop is locked")
@@ -640,30 +712,49 @@ class Camera(Device):
         self._asks = 0  # key frames asked for since the picture went
         self._stall_timer = None
         self.restart_when_idle = False  # Devices.restart_camera
+        self.loopback = loopback.Loopback()  # the module's control node: the device is made and removed through it
+        self.paths = []  # the devices written to now
+        self._dynamic = False  # made through the control node (else the module's options made them)
+        self._down_pending = False  # the tablet is gone, and the device stays until no program reads it
+        self._orphans = {}  # path -> Opened: devices that could not be removed yet, a program has them open
 
     def enable(self):
+        self._on = True
         if self.writers:
             return
-        paths = camera_devices()
         self.decoder = h264_decoder()
         self.rtc = webrtc()
         if self.rtc is None:
             self._set_state("webrtc")
             return
-        if not paths:
-            # Loaded already (another program's settings, before Plus One's
-            # options were there): reloading it is what is missing.
-            self._set_state("reload" if os.path.isdir("/sys/module/v4l2loopback") else "setup")
-            return
+        self._dynamic = self.loopback.usable()
+        if not self._dynamic:
+            # The package's udev rule gives the user the control node; without it the devices the
+            # module's options made (an older package's) are written to as they are.
+            if os.path.exists(self.loopback.control):
+                said_once("camera: v4l2loopback's control is not available to this user: the package's udev "
+                          "rule is missing (old package?)")
+            if not camera_devices():
+                # Loaded already (another program's settings): it applies after a restart.
+                self._set_state("reload" if os.path.isdir("/sys/module/v4l2loopback") else "setup")
+                return
         if self.decoder is None:
             self._set_state("decoder")
             return
+        if not self._present():
+            self._set_state("waiting")  # the device is made when the tablet answers (presence_changed)
+            return
+        self._up()
+
+    def _up(self):
+        """The device (made, if the control node allows) and the writers on it."""
         width, height, _bitrate = self.size = QUALITIES.get(self.app.settings.camera_quality, QUALITIES["720p"])
         self.out = (f"video/x-raw,format=YUY2,width={width},height={height},framerate={FPS}/1,"
                     f"pixel-aspect-ratio=1/1,interlace-mode=progressive,colorimetry=bt601,chroma-site=jpeg")
         # Black in YUY2: luma 16, chroma 128 (limited range, as bt601 says).
         self._black_frame = bytes((16, 128)) * (width * height)
         try:
+            paths = self.paths = self._make_devices()
             for path in paths:
                 # A queue of two at most, the older frame dropped: a program that reads
                 # slowly (or has the device open and does not read) blocks v4l2sink,
@@ -689,12 +780,42 @@ class Camera(Device):
             self._pace(False)
         except (GLib.Error, OSError, RuntimeError) as e:
             log("camera: not on:", getattr(e, "message", None) or str(e))
-            self.disable()
+            self._teardown()
             self._set_state("setup")
             return
         self._set_state("ready")
         log("camera: on, as", ", ".join(paths))
         self._opened(None)  # a program that had it open already
+
+    def _make_devices(self):
+        """/dev/videoN to write to: the one made now through the control node, or the ones that
+        are there (the module's options). One only, for good: any other of its label, left by a
+        Plus One that did not end cleanly, is removed; if a program has it open it is written to
+        (and removed with the rest)."""
+        if not self._dynamic:
+            return camera_devices()
+        kept = []
+        for path in camera_devices():
+            number = loopback.number_of(path)
+            try:
+                self.loopback.remove(number)
+                log(f"camera: {path}, left by a Plus One before, removed")
+            except OSError as e:
+                if e.errno == errno.EBUSY:
+                    self._unwatch(path)
+                    kept.append(path)
+                elif e.errno != errno.ENODEV:
+                    log(f"camera: {path} not removed:", e.strerror)
+        if kept:
+            for extra in kept[1:]:
+                self._remove_when_free(extra, loopback.number_of(extra))
+            return kept[:1]
+        number = self.loopback.add(CAMERA_LABEL)
+        path = f"/dev/video{number}"
+        if not loopback.wait_for_node(path):
+            self._remove([path])
+            raise OSError(f"{path} did not come")
+        return [path]
 
     def _write(self, buffer):
         for frames in self.frames:
@@ -722,6 +843,13 @@ class Camera(Device):
         self._black_timer = GLib.timeout_add(1000 // FPS if fast else 1000, self._black)
 
     def disable(self):
+        self._on = False
+        self._teardown()
+        self.restart_when_idle = False
+        self._set_state("off")
+
+    def _teardown(self):
+        """The writers closed and the device removed (once no program has it open)."""
         self.stop_feed()
         self._chain = self._link_session = None
         self._last = None
@@ -735,14 +863,88 @@ class Camera(Device):
             opened.close()
         for writer in self.writers:
             writer.get_bus().remove_signal_watch()
-            writer.set_state(Gst.State.NULL)
+            writer.set_state(Gst.State.NULL)  # (closed: the device can be removed)
         self.writers, self.opened, self.frames = [], [], []
         self._in_use = False
-        self.restart_when_idle = False
-        self._set_state("off")
+        self._down_pending = False
+        self._users([])
+        paths, self.paths = self.paths, []
+        if self._dynamic:
+            self._remove(paths)
+
+    # -- the device comes and goes with the tablet's answers (presence.py) -----------------------
+    def presence_changed(self, present):
+        if not self._on:
+            return
+        if present:
+            self._down_pending = False  # it stayed, a program was reading it: nothing to make again
+            if not self.writers:
+                self.enable()
+        elif self.writers:
+            if self._reading():
+                # Removing it would break the program: the last picture (or black) is written
+                # meanwhile, and the device goes when the last one lets go (_opened).
+                self._down_pending = True
+                log("camera: the tablet does not answer: the device stays while a program reads it")
+            else:
+                self._leave()
+
+    def _reading(self):
+        return any(opened.count > opened.baseline for opened in self.opened)
+
+    def _leave(self):
+        """The tablet does not answer, and no program has the device: it goes."""
+        if self._on and self.writers and not self._present() and not self._reading():
+            log("camera: the tablet does not answer: the device is removed")
+            self._teardown()
+            self._set_state("waiting")
+
+    def _remove(self, paths):
+        for path in paths:
+            number = loopback.number_of(path)
+            try:
+                self.loopback.remove(number)
+            except OSError as e:
+                if e.errno == errno.EBUSY:
+                    self._remove_when_free(path, number)  # a program opened it meanwhile
+                elif e.errno != errno.ENODEV:
+                    log(f"camera: {path} not removed:", e.strerror)
+
+    def _remove_when_free(self, path, number):
+        """A program has the device open and nothing writes to it any more (Plus One is
+        switched off, or exits): it goes when the last lets go, as inotify says (no polling)."""
+        if path in self._orphans:
+            return
+        try:
+            watch = Opened(path, lambda _count: GLib.idle_add(once(self._free, path, number)))
+        except OSError:
+            return  # not watched: the next start removes it
+        watch.count = holders(path)
+        self._orphans[path] = watch
+        log(f"camera: {path} stays while a program has it open")
+        self._free(path, number)
+
+    def _free(self, path, number):
+        watch = self._orphans.get(path)
+        if watch is None or watch.count > 0:
+            return
+        try:
+            self.loopback.remove(number)
+        except OSError as e:
+            if e.errno == errno.EBUSY:
+                return  # another program, since: its close is the next event
+        self._unwatch(path)
+        log(f"camera: {path} removed")
+
+    def _unwatch(self, path):
+        watch = self._orphans.pop(path, None)
+        if watch is not None:
+            watch.close()
 
     def _opened(self, _count):
-        reading = any(opened.count > opened.baseline for opened in self.opened)
+        reading = self._reading()
+        if self._down_pending and not reading:
+            GLib.idle_add(once(self._leave))  # (not from inside the watch's own event)
         if self.frames:
             self._pace(reading)
         self._users(holder_names([opened.path for opened in self.opened]) if reading else [])
@@ -780,17 +982,27 @@ class Camera(Device):
             media = camlink.Media()
             media.start()
             self._media = media
-        self._link_session = camlink.LinkReceiver(self._media, use, self._decode_tail(rotate=True), self._new_chain)
+        self._link_session = camlink.LinkReceiver(
+            self._media, use, lambda codec: self._decode_tail(rotate=True, codec=codec), self._new_chain,
+            offered=camera_codecs())
         return self._link_session
 
-    def _decode_tail(self, rotate=False):
-        """From the access units to the writers' format: the end of both chains. rotate: a
-        videoflip after the decoder, for the tablet's own rotation (the link's frames
-        come as the sensor gave them; WebRTC's are upright)."""
-        decoder = f"{self.decoder} output-corrupt=false" if self.decoder == "avdec_h264" else self.decoder
+    def _decode_tail(self, rotate=False, codec="h264"):
+        """From the access units to the writers' format: the end of both chains. rotate: an
+        element named "rotate" after the decoder, for the tablet's own rotation (the link's
+        frames come as the sensor gave them; WebRTC's are upright). codec: "h264", or
+        "hevc" (the link's only)."""
+        end = f"! videorate drop-only=true ! {self.out} ! appsink name=decoded emit-signals=true sync=false max-buffers=2 drop=true"
+        hevc = codec == "hevc"
+        parse = "h265parse" if hevc else "h264parse"
+        if hevc_gpu() if hevc else gpu_decoding():
+            # Decoded, turned (rotate), converted and scaled with borders in the GPU, once.
+            return (f"{parse} ! {'vah265dec' if hevc else 'vah264dec'} ! vapostproc{' name=rotate' if rotate else ''} "
+                    f"add-borders=true {end}")
+        decoder = "avdec_h265" if hevc else self.decoder
+        decoder = f"{decoder} output-corrupt=false" if decoder.startswith("avdec_") else decoder
         flip = " ! videoflip name=rotate method=none" if rotate else ""
-        return (f"h264parse ! {decoder}{flip} ! videoconvert ! videoscale add-borders=true ! videorate drop-only=true "
-                f"! {self.out} ! appsink name=decoded emit-signals=true sync=false max-buffers=2 drop=true")
+        return f"{parse} ! {decoder}{flip} ! videoconvert ! videoscale add-borders=true {end}"
 
     def _on_pad(self, receiver, pad):
         # Nothing before a key frame, a new one asked for (PLI) after a loss,
@@ -844,8 +1056,20 @@ class Camera(Device):
 
     def _decoded_frame(self, sink):
         # The writer's own time on it (do-timestamp), not the session's.
-        buffer = sink.emit("pull-sample").get_buffer().copy()
-        buffer.pts = buffer.dts = Gst.CLOCK_TIME_NONE
+        source = sink.emit("pull-sample").get_buffer()
+        if self._link_session is not None and "PLUSONE_CAMERA_AGE" in os.environ:
+            self._link_session.decoded(source.pts)  # (a measure of the delay, off unless asked)
+        # Into memory of its own, here, on the decoder's thread: what the GPU decodes into is the
+        # GPU driver's, and the writers (another thread, a queue of two, the picture kept for a stall)
+        # read it later, while the session's pipeline may be taken down: Intel's driver went down
+        # in the writer's thread (iHD_drv_video, a segfault that took the whole app with it).
+        ok, info = source.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        try:
+            buffer = Gst.Buffer.new_wrapped(bytes(info.data))
+        finally:
+            source.unmap(info)
         self._live_at = time.monotonic()
         if self.feed:
             self._last = buffer
@@ -878,8 +1102,10 @@ class AudioDevice(Device):
         self.watch = None
         self.pauses = None  # pactl subscribe, when WATCH_PAUSES
         self._asked = 0  # the last look at who uses it (pw-dump), its number
+        self._leave_pending = False  # the tablet is gone, and the node stays until no program is linked to it
 
     def enable(self):
+        self._on = True
         if self.module:
             return
         if self.NEEDS == "webrtc":
@@ -893,6 +1119,12 @@ class AudioDevice(Device):
         if not all(shutil.which(tool) for tool in ("pactl", "pw-link", "pw-dump")):
             self._set_state("setup")
             return
+        if not self._present():
+            self._set_state("waiting")  # the node is made when the tablet answers (presence_changed)
+            return
+        self._create()
+
+    def _create(self):
         unload_stale(self.NAME)
         try:
             # No rate of its own: it follows the graph's (Bluetooth headphones
@@ -912,6 +1144,8 @@ class AudioDevice(Device):
         log(f"{self.kind}: on, as", self.NAME)
 
     def disable(self):
+        self._on = False
+        self._leave_pending = False
         self.end()
         if self.watch:
             self.watch.force_exit()
@@ -928,6 +1162,31 @@ class AudioDevice(Device):
         self.links.clear()
         self._in_use = False
         self._set_state("off")
+
+    # -- the node comes and goes with the tablet's answers (presence.py) -----------------------
+    def presence_changed(self, present):
+        if not self._on:
+            return
+        if present:
+            self._leave_pending = False  # it stayed, a program was linked to it
+            if not self.module:
+                self.enable()
+        elif self.module:
+            if self.links:
+                # Unloaded, the program would lose its microphone or output under it: it goes
+                # when the last link does (_line).
+                self._leave_pending = True
+                log(f"{self.kind}: the tablet does not answer: its node stays while a program is linked to it")
+            else:
+                self._leave()
+
+    def _leave(self):
+        """The tablet does not answer, and no program is linked to the node: it goes."""
+        if self._on and self.module and not self._present() and not self.links:
+            log(f"{self.kind}: the tablet does not answer: its node is unloaded")
+            self.disable()  # all that switching off does (the subclasses' too), but the switch stays on
+            self._on = True
+            self._set_state("waiting")
 
     def ours(self, link):
         """Whether link (output port, input port) is a program using it."""
@@ -1002,6 +1261,9 @@ class AudioDevice(Device):
             sign, link = changed
             if self.ours(link):
                 counted(self.links, sign, link)
+                if self._leave_pending and not self.links:
+                    self._leave()  # the last program let go of it
+                    return
                 self._look_again()
         stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._line, watch)
 
@@ -1090,11 +1352,19 @@ class Microphone(AudioDevice):
         # The tablet's libwebrtc takes the noise out only for "light": twice
         # (it and DeepFilterNet) took the voice's edges too.
         request = {"type": "microphone", "noise_reduction": self.noise == "light"}
-        self.feed = Feed(request, self.where, self._receiver, self._ready, self._problem)
+        self.feed = Feed(request, self.where, self._receiver, self._ready, self._problem, by_link=self._by_link)
         self.feed.start()
 
     def end(self):
         self.stop_feed()
+
+    def disable(self):
+        super().disable()
+        media, self._media = self._media, None
+        if media is not None:
+            media.close()  # the tablet's media channels are served while the microphone is on
+
+    _media = None  # camlink.Media("mic-media"): started by the first session over the link
 
     def _receiver(self):
         """The tablet's sound, decoded into a stream of Plus One's, linked into
@@ -1103,13 +1373,26 @@ class Microphone(AudioDevice):
         still missing the decoder conceals."""
         return self.rtc.Receiver("audio", self._on_pad)
 
-    def _on_pad(self, receiver, pad):
-        # A name of its own: linked by name, and the last session's stream
-        # may still be there for a moment (or a second one of this session's).
+    def _by_link(self, use):
+        """The tablet's sound over the link (miclink.py): a session whose packets are
+        put in order and decoded into the chain WebRTC's are."""
+        if not self.feed:
+            raise RuntimeError("the microphone is off")  # stopped meanwhile: no channels served again
+        if self._media is None:
+            media = camlink.Media(miclink.FEATURE)
+            media.start()
+            self._media = media
+        name, tail = self._decode_tail()
+        session = miclink.MicReceiver(self._media, use, tail, lambda pipeline: self._link_stream(session, name))
+        return session
+
+    def _decode_tail(self):
+        """The stream's name and the end of both chains, after the decoder: the noise
+        taken out if neural, the level set (voice()), into PipeWire. A name of its own:
+        linked by name, and the last session's stream may still be there for a moment
+        (or a second one of this session's)."""
         name = f"{MIC_FEED}-{next(self._streams)}"
-        # Decoded, the noise taken out if neural, the level set (voice()).
-        self.rtc.link(receiver.pipeline, pad,
-                      f"rtpopusdepay ! opusdec plc=true use-inband-fec=true ! audioconvert ! audioresample "
+        return name, (f"audioconvert ! audioresample "
                       f"! audio/x-raw,format=F32LE,rate=48000,channels=1 ! {self.chain} "
                       f"! audioconvert dithering=none ! audio/x-raw,format=S16LE,rate=48000,channels=1 "
                       f"! queue max-size-time={MIC_BEHIND} max-size-buffers=0 max-size-bytes=0 leaky=downstream "
@@ -1119,10 +1402,17 @@ class Microphone(AudioDevice):
                       # a packet was always 64 samples short, and the source went silent.
                       f"! pipewiresink sync=false stream-properties=\"props,node.name={name},"
                       f"node.autoconnect=false,media.type=Audio,node.latency=480/48000\"")
+
+    def _link_stream(self, receiver, name):
         # Its ports show once sound flows: waited for on another thread. Not
         # linked, the program would hear nothing: the session is made again.
         threading.Thread(target=lambda: link_feed(name) or receiver.fail("could not link Plus One's stream "
                                                                          "into the source"), daemon=True).start()
+
+    def _on_pad(self, receiver, pad):
+        name, tail = self._decode_tail()
+        self.rtc.link(receiver.pipeline, pad, f"rtpopusdepay ! {miclink.DECODER} ! {tail}")
+        self._link_stream(receiver, name)
 
 
 def link_feed(name, wait=5):
@@ -1345,6 +1635,8 @@ class Speakers(AudioDevice):
                 os.remove(self.WAS_OUTPUT)
 
     def disable(self):
+        # Also when the tablet is gone (AudioDevice._leave): the PC's sound goes to its own output,
+        # and comes back to this one when the tablet answers again.
         if self.module and default_sink() == SPEAKERS_NAME:
             os.makedirs(os.path.dirname(self.WAS_OUTPUT), exist_ok=True)
             open(self.WAS_OUTPUT, "w").close()
@@ -1472,7 +1764,9 @@ def unload_stale(name=MIC_NAME):
 
 
 class Devices:
-    """Camera, microphone and speakers, as the settings and the tablet in use say."""
+    """Camera, microphone and speakers, as the settings and the tablet in use say; the devices
+    themselves exist only while the tablet answers (presence.py)."""
+    presence = None  # presence.Presence, shared by the three
 
     def __init__(self, app):
         self.app = app
@@ -1480,6 +1774,18 @@ class Devices:
         self.microphone = Microphone(app)
         self.speakers = Speakers(app)
         self.tablet = None  # the fingerprint of the tablet in use, as last applied
+        self.presence = presence.Presence(self.where, self._presence_changed)
+        for device in (self.camera, self.microphone, self.speakers):
+            device.presence = self.presence
+
+    def where(self):
+        """The tablet in use's addresses and app id (the probe's thread), or None."""
+        tablet = self.app.tablets.active()
+        return (self.app.tablets.targets(tablet), tablet.app_id) if tablet else None
+
+    def _presence_changed(self, present):
+        for device in (self.camera, self.microphone, self.speakers):
+            device.presence_changed(present)
 
     def apply(self):
         settings = self.app.settings
@@ -1492,8 +1798,15 @@ class Devices:
         # microphone a program picked stays, and says the tablet is away).
         here = active is not None and (bool(self.app.tablets.addresses(active))
                                        or self.app.paths.path(active.fingerprint) is not None)
-        for device, on in ((self.camera, settings.camera), (self.microphone, settings.microphone),
-                           (self.speakers, settings.speakers and here)):
+        wanted = [(self.camera, settings.camera), (self.microphone, settings.microphone),
+                  (self.speakers, settings.speakers and here)]
+        if self.presence is not None:
+            # One probe of the tablet for the three, while any of them is on; another tablet: not
+            # known to answer until it does.
+            if changed:
+                self.presence.retarget()
+            self.presence.want(active is not None and any(on for _device, on in wanted))
+        for device, on in wanted:
             if on and active is not None:
                 device.enable()
                 if changed:
@@ -1522,6 +1835,8 @@ class Devices:
         self.apply()
 
     def shutdown(self):
+        if self.presence is not None:
+            self.presence.stop()
         self.camera.disable()
         self.microphone.disable()
         self.speakers.disable()

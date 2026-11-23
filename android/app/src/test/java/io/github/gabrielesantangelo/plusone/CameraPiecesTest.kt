@@ -93,4 +93,38 @@ class CameraPiecesTest {
     fun aSliceBeforeAnSpsMeansNone() {
         assertTrue(!AnnexB.hasSps(idr + sps))
     }
+
+    private val vps = start + byteArrayOf(0x40, 1, 5)  // type 32
+    private val hsps = start + byteArrayOf(0x42, 1, 6)  // 33
+    private val hpps = start + byteArrayOf(0x44, 1, 7)  // 34
+    private val hidr = start + byteArrayOf(0x26, 1, 9, 9)  // 19: IDR_W_RADL
+    private val hidrN = start + byteArrayOf(0x28, 1, 9, 9)  // 20: IDR_N_LP
+    private val trail = start + byteArrayOf(0x02, 1, 9)  // 1: a P frame
+
+    @Test
+    fun anHevcKeyFrameGetsVpsSpsPpsAheadOfTheIdr() {
+        val config = vps + hsps + hpps
+        assertArrayEquals(config + hidr, AnnexB.forKey(config, hidr, hevc = true))
+        assertArrayEquals(config + hidrN, AnnexB.forKey(config, hidrN, hevc = true))
+    }
+
+    @Test
+    fun anHevcKeyFrameThatHasThemKeepsThemOnce() {
+        val whole = vps + hsps + hpps + hidr
+        assertArrayEquals(whole, AnnexB.forKey(vps + hsps + hpps, whole, hevc = true))
+        val spsFirst = byteArrayOf(0, 0, 1, 0x4E, 1, 0) + byteArrayOf(0, 0, 1, 0x42, 1, 6) + hidr  // an SEI (39), then SPS
+        assertTrue(AnnexB.hasParameterSets(spsFirst, hevc = true))
+    }
+
+    @Test
+    fun anHevcSliceBeforeAnyParameterSetMeansNone() {
+        assertTrue(!AnnexB.hasParameterSets(hidr + hsps, hevc = true))
+        assertTrue(!AnnexB.hasParameterSets(trail, hevc = true))
+    }
+
+    @Test
+    fun theTwoCodecsAreNotMixedUp() {
+        assertTrue(!AnnexB.hasParameterSets(sps + idr, hevc = true))  // H.264's SPS (0x67 -> 51) is no HEVC one
+        assertTrue(!AnnexB.hasParameterSets(vps + hsps + hidr, hevc = false))  // HEVC's 0x40 is type 0 for H.264
+    }
 }

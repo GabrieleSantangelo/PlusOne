@@ -205,9 +205,11 @@ _IT = {
     "Needs the v4l2loopback module: see the README": "Serve il modulo v4l2loopback: vedi il README",
     "Needs PipeWire's pactl and pw-link": "Servono pactl e pw-link di PipeWire",
     "Needs an H.264 decoder: gstreamer1.0-libav": "Serve un decodificatore H.264: gstreamer1.0-libav",
-    "The webcam module is loaded with other settings: sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback":
-        "Il modulo della webcam è caricato con altre impostazioni: sudo modprobe -r v4l2loopback && "
-        "sudo modprobe v4l2loopback",
+    "The webcam module is loaded with other settings: it applies after a restart":
+        "Il modulo della webcam è caricato con altre impostazioni: si applicano al riavvio",
+    "On: the webcam appears when the tablet answers": "Attiva: la webcam compare quando il tablet risponde",
+    "On: the microphone appears when the tablet answers": "Attivo: il microfono compare quando il tablet risponde",
+    "On: the output appears when the tablet answers": "Attiva: l'uscita compare quando il tablet risponde",
     "Needs WebRTC for GStreamer: gstreamer1.0-nice and gir1.2-gst-plugins-bad-1.0":
         "Serve WebRTC per GStreamer: gstreamer1.0-nice e gir1.2-gst-plugins-bad-1.0",
     "As a webcam for this PC's programs": "Come webcam per i programmi di questo PC",
