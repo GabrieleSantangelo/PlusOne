@@ -61,3 +61,11 @@ class Discovery:
             listen = getattr(source, "refresh_pairing", None)
             if listen:
                 listen()
+
+    def rescan(self):
+        """The PC woke from suspend or its network changed: each source forgets what it saw and looks anew
+        (a source that keeps nothing across it has no rescan)."""
+        for source in self.sources:
+            rescan = getattr(source, "rescan", None)
+            if rescan:
+                rescan()

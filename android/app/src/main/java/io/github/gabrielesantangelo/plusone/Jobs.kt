@@ -43,6 +43,11 @@ object Jobs {
         var draftPage = 0
     }
 
+    /** ms since the tablet booted, asleep included (elapsedRealtime): not the wall clock, which a network's time
+     * (NTP) sets at once when the tablet wakes somewhere else, and which says nothing about how long a PC
+     * was away. A test's own clock here. */
+    @Volatile var clock: () -> Long = android.os.SystemClock::elapsedRealtime
+
     private val counter = AtomicLong()
     private val jobs = ConcurrentHashMap<String, Job>()
     // Not on the UI thread; one thread per answer, so a PC that stops
@@ -108,11 +113,11 @@ object Jobs {
 
     /** A connection ended: its jobs wait for the PC to come back. */
     fun detach(link: Any) {
-        val now = System.currentTimeMillis()
+        val now = clock()
         for (job in jobs.values) synchronized(job) {
             if (job.link === link) {
                 job.link = null
-                job.lostAt = now
+                job.lostAt = now.coerceAtLeast(1)  // 0 is "not lost"
             }
         }
     }
@@ -120,7 +125,7 @@ object Jobs {
     /** Jobs whose PC has not been back for so long that it gave up
      * (sign_jobs.py RESUME_FOR): taken off the queue, and returned. */
     fun expire(after: Long = EXPIRE): List<Job> {
-        val now = System.currentTimeMillis()
+        val now = clock()
         val gone = jobs.values.filter { it.lostAt > 0 && now - it.lostAt > after }
         gone.forEach { jobs.remove(it.id) }
         if (gone.isNotEmpty()) changed()

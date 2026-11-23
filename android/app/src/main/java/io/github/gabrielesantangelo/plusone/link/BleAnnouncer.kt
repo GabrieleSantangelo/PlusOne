@@ -51,6 +51,9 @@ class BleAnnouncer(private val context: Context, private val appFingerprint: Str
                              val port: Int, val name: String)
     private var now: Shown? = null
     private var callback: AdvertiseCallback? = null
+    /** The last start did not go through (Android said no, or Bluetooth was in between): refresh() again. */
+    @Volatile var failed = false
+        private set
     private val rotate = object : Runnable {
         override fun run() {
             synchronized(this@BleAnnouncer) { rotation++ }
@@ -86,6 +89,18 @@ class BleAnnouncer(private val context: Context, private val appFingerprint: Str
                 else -> return
             }
         }
+        refresh()
+    }
+
+    /** Advertising again whatever was advertised: Bluetooth went off and on (the advert went with it, and
+     * what is remembered here as running is not), the tablet is on another network, the app was frozen
+     * for a long time. devices: the PCs with a session now, read from the core (what its events said
+     * may have been missed): they are not advertised for. */
+    @Synchronized
+    fun restart(devices: Set<String>? = null) {
+        if (devices != null) connected = devices
+        stop()
+        failed = false
         refresh()
     }
 
@@ -143,7 +158,7 @@ class BleAnnouncer(private val context: Context, private val appFingerprint: Str
         val started = object : AdvertiseCallback() {
             override fun onStartFailure(errorCode: Int) {
                 Log.w(TAG, "ble: not advertising ($errorCode)")
-                synchronized(this@BleAnnouncer) { if (callback === this) { callback = null; now = null } }
+                synchronized(this@BleAnnouncer) { if (callback === this) { callback = null; now = null; failed = true } }
             }
         }
         try {
@@ -151,9 +166,11 @@ class BleAnnouncer(private val context: Context, private val appFingerprint: Str
             else advertiser.startAdvertising(settings, advertised, started)
             callback = started
             now = told
+            failed = false
             Log.i(TAG, if (opened) "ble: advertising, pairing open" else "ble: advertising for ${told.pcs.size} PC(s)")
         } catch (e: Exception) {  // permission taken back, Bluetooth gone off: tried again at the next refresh
             Log.w(TAG, "ble: $e")
+            failed = true
         }
     }
 

@@ -8,4 +8,11 @@ After=plus-one-link.socket
 [Service]
 ExecStart=/usr/lib/plus-one/plus-one-link
 Restart=on-failure
+# A daemon that is up but stuck (after a suspend, say) is killed and started
+# again: it tells systemd each half of this while it answers its own socket
+# (plus-one-link's watchdog.rs). Restart=on-failure restarts it as it does one
+# that died; a hung stop is not waited for 90 s.
+WatchdogSec=60
+NotifyAccess=main
+TimeoutStopSec=10
 NoNewPrivileges=yes

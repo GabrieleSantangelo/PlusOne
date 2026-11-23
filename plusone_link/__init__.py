@@ -248,6 +248,12 @@ class Link:
         """The session with the tablet over (its channels with it)."""
         self._request({"op": "close", "device": device})
 
+    def rediscover(self):
+        """After a sleep or a change of network: plus-one-link ends the sessions with no path, forgets the
+        addresses of networks this PC is not on and looks at every path now. {"dropped": n, "forgot": m}."""
+        reply = self._request({"op": "rediscover"})[0]
+        return {"dropped": reply.get("dropped", 0), "forgot": reply.get("forgot", 0)}
+
     def browse(self, wait=1.5):
         """The tablets announcing the link nearby (mDNS): [{"id" (its start),
         "name", "version", "address"}]."""

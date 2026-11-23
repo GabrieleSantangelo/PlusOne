@@ -39,6 +39,18 @@
 //!                                for another asking): id, name, address
 //!   {"op": "queued", "device"}   bytes on their way to it, not yet sent;
 //!                                dropped, as devices' (one call each frame)
+//!   {"op": "rediscover"}         the app's word that the PC resumed or changed
+//!                                network (the daemon finds out itself too: its
+//!                                resume detector and netlink): the sessions
+//!                                with no path closed (a later open makes
+//!                                a new one), the remembered addresses of
+//!                                networks the PC is not on forgotten, the
+//!                                Bluetooth LE rate limit reset, every path
+//!                                of every session tried at once (lost
+//!                                within about a second unless heard) and
+//!                                the tablets reached for again; answers at
+//!                                once: {"ok": true, "dropped": sessions
+//!                                closed, "forgot": addresses forgotten}
 //!   {"op": "close", "device"}    its session over (its channels with it)
 //!   {"op": "usb"[, "use": false]}  any Android tablet plugged in asked to be
 //!                                Plus One's accessory (usb.rs), from now on;
@@ -73,7 +85,9 @@
 mod addresses;
 mod api;
 mod bluez;
+mod netlink;
 mod usb;
+mod watchdog;
 
 use plusone_link::{log, Class, Event, Identity, Node};
 use serde_json::{json, Value};
@@ -81,7 +95,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REQUEST: usize = 64 << 10;
 const SERVICE: &str = "_plusone-link._tcp.local";
@@ -118,6 +132,20 @@ struct Daemon {
     /// Who serves each feature now (a serial: the last one to ask).
     serving: Mutex<std::collections::HashMap<String, u64>>,
     serial: AtomicU64,
+    /// The machine slept since the daemon last looked (check_resume()), and
+    /// since the BLE rate limit did (ble_due()): each its own news.
+    resume: plusone_link::clock::Resume,
+    resume_ble: plusone_link::clock::Resume,
+    /// Tablets whose session was detached with a channel open: if it ends
+    /// for want of a path, they are reached for again (recover()).
+    in_use: Mutex<std::collections::HashSet<String>>,
+    recovering: Mutex<std::collections::HashSet<String>>,
+    /// Counts the nudges (rediscover, resume) a recovery's wait ends at.
+    nudges: (Mutex<u64>, std::sync::Condvar),
+    /// Where the daemon listens (--listen), for listening again.
+    listening: Mutex<Option<std::net::SocketAddr>>,
+    /// When the idle thread (reap) last came round: the watchdog's.
+    reaped: Mutex<Instant>,
 }
 
 /// What a tablet's addresses being tried needs (verify()): one trying at a
@@ -133,8 +161,27 @@ const BLE_WINDOW: Duration = Duration::from_secs(5);
 /// ...and is made for a tablet this often at most (a tablet away is reached for each second).
 const BLE_EVERY: Duration = Duration::from_secs(30);
 
+/// A tablet whose session in use ended for want of a path (the PC and the
+/// tablet moved to other networks, one woke long after the other) is reached
+/// for again: first after this, twice as long after each failure up to
+/// RECOVER_MOST, for RECOVER_FOR in all (awake time: a suspend is not counted).
+const RECOVER_FIRST: Duration = Duration::from_secs(1);
+const RECOVER_MOST: Duration = Duration::from_secs(30);
+const RECOVER_FOR: Duration = Duration::from_secs(10 * 60);
+/// How long `open` and `connect` with a device wait for it to be found
+/// (retried meanwhile: its addresses of before may be the only ones known, and
+/// mDNS may not hear it yet) unless the request says ("timeout").
+const REACH_WITHIN: Duration = Duration::from_secs(5);
+
 /// The most of the addresses a tablet tells that are dialled at once.
 const VERIFIED: usize = 4;
+
+/// Whether a session's end is one to be reached for again: it was in use
+/// and ended for want of a path, not closed on purpose (by us, by the
+/// tablet's bye, by unpairing).
+fn wants_recovery(was_in_use: bool, reason: &str) -> bool {
+    was_in_use && reason.starts_with(plusone_link::session::NO_PATH)
+}
 
 fn paired(config: &Path) -> serde_json::Map<String, Value> {
     std::fs::read(config.join("paired.json")).ok()
@@ -151,7 +198,10 @@ impl Daemon {
     fn new(node: Node, config: PathBuf, ours: String, state: PathBuf) -> Daemon {
         Daemon { node, config, ours, state, changing: Mutex::default(), pairing_scanning: Default::default(), scanned: Mutex::default(), verifying: Mutex::default(), finding: Mutex::default(), usb: usb::Watcher::new(),
                  switched: Mutex::default(), watchers: Mutex::default(), coming_back: Mutex::default(),
-                 serving: Mutex::default(), serial: AtomicU64::new(0) }
+                 serving: Mutex::default(), serial: AtomicU64::new(0), resume: Default::default(),
+                 resume_ble: Default::default(), in_use: Mutex::default(), recovering: Mutex::default(),
+                 nudges: (Mutex::new(0), std::sync::Condvar::new()), listening: Mutex::default(),
+                 reaped: Mutex::new(Instant::now()) }
     }
 
     fn devices(&self) -> Value {
@@ -190,7 +240,7 @@ impl Daemon {
                     session
                 }
             }
-            (None, Some(device)) => self.session(device)?,
+            (None, Some(device)) => self.session_within(device, timeout)?,
             (None, None) => return Err("no address or device".into()),
         };
         Ok(json!({"ok": true, "device": session.peer, "name": session.name}))
@@ -224,6 +274,10 @@ impl Daemon {
     /// within BLE_EVERY of the last time (noted now, if it is).
     fn ble_due(&self, device: &str, now: std::time::Instant) -> bool {
         let mut scanned = self.scanned.lock().unwrap();
+        // Slept since: the last look (monotonic time stood still) is of another place.
+        if self.resume_ble.slept().is_some() {
+            scanned.clear();
+        }
         if scanned.get(device).is_some_and(|last| now.duration_since(*last) < BLE_EVERY) {
             return false;
         }
@@ -334,6 +388,25 @@ impl Daemon {
         self.reach(device)
     }
 
+    /// As session(), retried for up to within when the tablet is not found
+    /// (not paired: at once): the addresses known may all be of a network
+    /// the PC left, and mDNS may not hear the tablet yet (it woke after
+    /// the PC, say), which is no reason to fail for good.
+    fn session_within(&self, device: &str, within: Duration) -> Result<Arc<plusone_link::Session>, String> {
+        let until = Instant::now() + within;
+        loop {
+            match self.session(device) {
+                Ok(session) => return Ok(session),
+                Err(e) => {
+                    if !paired(&self.config).contains_key(device) || Instant::now() >= until {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        }
+    }
+
     /// The tablet, reached anew: where it was last reached, else wherever
     /// mDNS finds it (looked for meanwhile, connected to only if the first
     /// failed: never two at once). A session it has with us goes on there.
@@ -350,22 +423,6 @@ impl Daemon {
             return Ok(session);  // reached while this waited
         }
         let (id, ours) = (device.to_owned(), self.ours.clone());
-        // A name of its own (unnamed, it took its caller's: come_back's).
-        let looking = std::thread::Builder::new().name("link-find".into()).spawn(move || {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let mine = |f: &plusone_link::mdns::Found| plusone_link::mdns::announces(f, &id, &ours, now);
-            plusone_link::mdns::browse(SERVICE, Duration::from_secs(3), mine).map_err(|e| e.to_string())
-                .and_then(|all| match all.iter().find(|f| mine(f)) {
-                    Some(found) => Ok(found.address),
-                    None => {
-                        // What is there that is not this tablet: a lab's other tablets, say.
-                        let seen: Vec<String> = all.iter().map(|f| format!("{} at {}",
-                            f.txt.get("name").map_or("a tablet", |n| n.as_str()), f.address.ip())).collect();
-                        Err(if seen.is_empty() { "not found nearby".to_owned() }
-                            else { format!("not found nearby (others there: {})", seen.join(", ")) })
-                    }
-                })
-        }).ok();
         let mut why = Vec::new();
         // Where it was reached before, or told it can be (over a cable, say),
         // on the networks this PC is on now; those of others stay for later.
@@ -385,35 +442,68 @@ impl Daemon {
                 None
             }
         };
-        // All at once: each up to its 1.5 s, the first to answer taken (a tablet at the
-        // second of two addresses waited for the first's timeout).
+        // All at once, the first to answer taken: where it was reached before
+        // (each up to its 1.5 s: a tablet at the second of two addresses
+        // waited for the first's timeout), and wherever mDNS finds it, which
+        // is looked for meanwhile (not after: addresses of a network left
+        // answer nothing, and each waited its timeout before the tablet,
+        // there all along, was looked for).
         let (tried, results) = std::sync::mpsc::channel();
+        let found = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for address in remembered.iter().copied() {
             let (node, tried) = (self.node.clone(), tried.clone());
             let _ = std::thread::Builder::new().name("link-dial".into()).spawn(move || {
-                let _ = tried.send((address, node.connect(address, Duration::from_millis(1500))));
+                let _ = tried.send((Some(address), node.connect(address, Duration::from_millis(1500))));
             });
+        }
+        {
+            // A name of its own (unnamed, it took its caller's: come_back's).
+            let (node, tried, found, remembered) = (self.node.clone(), tried.clone(), found.clone(), remembered.clone());
+            let looking = std::thread::Builder::new().name("link-find".into()).spawn(move || {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let mine = |f: &plusone_link::mdns::Found| plusone_link::mdns::announces(f, &id, &ours, now);
+                let heard = plusone_link::mdns::browse(SERVICE, Duration::from_secs(3), mine).map_err(|e| e.to_string())
+                    .and_then(|all| match all.iter().find(|f| mine(f)) {
+                        Some(found) => Ok(found.address),
+                        None => {
+                            // What is there that is not this tablet: a lab's other tablets, say.
+                            let seen: Vec<String> = all.iter().map(|f| format!("{} at {}",
+                                f.txt.get("name").map_or("a tablet", |n| n.as_str()), f.address.ip())).collect();
+                            Err(if seen.is_empty() { "not found nearby".to_owned() }
+                                else { format!("not found nearby (others there: {})", seen.join(", ")) })
+                        }
+                    });
+                match heard {
+                    // Where one of the tries was: that one's.
+                    Ok(address) if remembered.contains(&address) => {}
+                    // One already taken: not another path to it.
+                    Ok(_) if found.load(Ordering::SeqCst) => {}
+                    Ok(address) => {
+                        let _ = tried.send((Some(address), node.connect(address, Duration::from_millis(1500))));
+                    }
+                    Err(e) => {
+                        let _ = tried.send((None, Err(e)));
+                    }
+                }
+            });
+            if looking.is_err() {
+                why.push("mDNS failed".into());
+            }
         }
         drop(tried);
         while let Ok((address, result)) = results.recv() {
             match result {
                 Ok(session) if session.peer == device => {
-                    self.reached(device, address);
+                    found.store(true, Ordering::SeqCst);
+                    if let Some(address) = address {
+                        self.reached(device, address);
+                    }
                     return Ok(session);
                 }
-                Ok(session) => why.push(format!("{} answered at {address}", &session.peer[..8])),
+                Ok(session) => why.push(format!("{} answered at {}", &session.peer[..8],
+                                                address.map_or(String::new(), |a| a.to_string()))),
                 Err(e) => why.push(e),
             }
-        }
-        match looking.map(|looking| looking.join()) {
-            Some(Ok(Ok(address))) if !remembered.contains(&address) => {
-                if let Some(session) = attempt(address, &mut why) {
-                    return Ok(session);
-                }
-            }
-            Some(Ok(Ok(_))) => {}  // where one of the tries was
-            Some(Ok(Err(e))) => why.push(e),
-            _ => why.push("mDNS failed".into()),
         }
         // Where multicast does not go and the last addresses no longer hold:
         // the tablet's own advertisement, which only this PC can read.
@@ -538,11 +628,13 @@ impl Daemon {
     }
 
     /// Sessions with no channel for IDLE: closed.
-    fn reap(&self) {
+    fn reap(self: &Arc<Self>) {
         let mut idle: std::collections::HashMap<String, std::time::Instant> = std::collections::HashMap::new();
         loop {
             std::thread::sleep(IDLE / 4);
             let now = std::time::Instant::now();
+            *self.reaped.lock().unwrap() = now;
+            self.check_resume();
             // Forgotten by the user meanwhile: over now.
             self.node.check_paired();
             let sessions = self.node.sessions();
@@ -561,7 +653,8 @@ impl Daemon {
 
     fn open(&self, request: &Value) -> Result<(Value, OwnedFd), String> {
         let device = request["device"].as_str().ok_or("no device")?;
-        let session = self.session(device)?;
+        let within = request["timeout"].as_f64().filter(|t| t.is_finite()).map_or(REACH_WITHIN, |t| Duration::from_secs_f64(t.clamp(0.1, 60.0)));
+        let session = self.session_within(device, within)?;
         let class = request["class"].as_str().and_then(Class::parse).ok_or("no class")?;
         let feature = request["feature"].as_str().ok_or("no feature")?;
         let channel = session.open(feature, request["channel"].as_str().unwrap_or(""), class)?;
@@ -605,6 +698,22 @@ impl Daemon {
             (!session.by_quic()).then(|| json!({"event": "budget", "device": session.peer,
                                                "kbps": session.rate().map(|rate| rate * 8 / 1000)}))
         };
+        // What this daemon keeps of how a session went (recover()).
+        match &event {
+            Event::Detached(session) if session.channels() > 0 => {
+                self.in_use.lock().unwrap().insert(session.peer.clone());
+            }
+            Event::Up(session) | Event::Moved(session) => {
+                self.in_use.lock().unwrap().remove(&session.peer);
+            }
+            Event::Gone(device, reason) => {
+                let was_in_use = self.in_use.lock().unwrap().remove(device);
+                if wants_recovery(was_in_use, reason) {
+                    self.recover(device.clone());
+                }
+            }
+            _ => {}
+        }
         let (message, also) = match event {
             Event::Up(session) => (json!({"event": "up", "device": session.peer, "name": session.name,
                                           "features": session.features(), "path": session.path(),
@@ -631,10 +740,160 @@ impl Daemon {
                 self.verify(session);
                 return;
             }
+            Event::ListenerDown(kind) => {
+                self.relisten(kind);
+                return;
+            }
         };
         for message in std::iter::once(message).chain(also) {
             self.tell(&message);
         }
+    }
+
+    /// The machine slept since this last looked (the daemon's own detector,
+    /// beside each session's: sessions with no thread to look have none
+    /// else): everything is tried again as for a rediscovery.
+    fn check_resume(self: &Arc<Self>) {
+        if let Some(slept) = self.resume.slept() {
+            log!("the machine slept {:.0} s", slept.as_secs_f64());
+            self.kicked();
+        }
+    }
+
+    /// Every path tried at once (the sessions find a dead one lost within
+    /// about a second), the BLE rate limit reset, the recoveries waiting
+    /// woken and the tablets with no path reached for now: the one function
+    /// a resume, a change of network and an app's word share.
+    fn kicked(self: &Arc<Self>) {
+        self.node.kick();
+        self.scanned.lock().unwrap().clear();
+        self.nudge();
+        for session in self.node.sessions() {
+            if !session.is_closed() && session.path().is_none() {
+                self.come_back(session);
+            }
+        }
+    }
+
+    /// {"op": "rediscover"}: kicked(), the sessions with no path closed, the
+    /// addresses of networks this PC is not on forgotten.
+    fn rediscover(self: &Arc<Self>) -> Value {
+        let mut dropped = 0;
+        for session in self.node.sessions() {
+            if !session.is_closed() && session.path().is_none() {
+                session.close();  // no path: nothing to say bye on, at once
+                dropped += 1;
+            }
+        }
+        let networks = plusone_link::sys::networks();
+        let forgot = std::cell::Cell::new(0usize);
+        self.change(|state| {
+            let mut changed = false;
+            for (_, entry) in state.iter_mut().filter(|(key, _)| key.as_str() != "usb") {
+                let known = addresses::read(Some(entry));
+                let kept = addresses::on_networks(&known, &networks);
+                if kept.len() != known.len() {
+                    forgot.set(forgot.get() + known.len() - kept.len());
+                    *entry = addresses::write(&kept);
+                    changed = true;
+                }
+            }
+            changed
+        });
+        log!("rediscovering: {dropped} sessions without a path closed, {} addresses forgotten", forgot.get());
+        self.kicked();
+        json!({"ok": true, "dropped": dropped, "forgot": forgot.get()})
+    }
+
+    /// Whoever waits in recover() woken.
+    fn nudge(&self) {
+        *self.nudges.0.lock().unwrap() += 1;
+        self.nudges.1.notify_all();
+    }
+
+    /// Waits up to wait, looking at the clock for a sleep each few seconds:
+    /// false if a nudge ended it early.
+    fn pause(self: &Arc<Self>, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        let seen = *self.nudges.0.lock().unwrap();
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            let guard = self.nudges.0.lock().unwrap();
+            let (guard, _) = self.nudges.1.wait_timeout_while(guard, left.min(Duration::from_secs(5)), |now| *now == seen).unwrap();
+            if *guard != seen {
+                return false;
+            }
+            drop(guard);
+            self.check_resume();
+        }
+    }
+
+    /// A tablet whose session in use ended for want of a path (they moved
+    /// to other networks, and one woke long after the other: more than
+    /// RESUME_WAIT_IN_USE) is reached for again, backing off, for
+    /// RECOVER_FOR: the session made then is up for the apps that watch
+    /// (they open their channels again), closed after IDLE if none do.
+    fn recover(self: &Arc<Self>, device: String) {
+        if !self.recovering.lock().unwrap().insert(device.clone()) {
+            return;
+        }
+        let (me, id) = (self.clone(), device.clone());
+        let spawned = std::thread::Builder::new().name("link-recover".into()).spawn(move || {
+            let (until, mut wait) = (Instant::now() + RECOVER_FOR, RECOVER_FIRST);
+            let label = id[..8.min(id.len())].to_owned();
+            log!("{label}: its session in use ended for want of a path: reached for again");
+            loop {
+                if !me.pause(wait) {
+                    wait = RECOVER_FIRST;  // nudged: what changed may mend it now
+                }
+                if me.node.is_closed() || !paired(&me.config).contains_key(&id) || Instant::now() >= until {
+                    break;
+                }
+                // One made meanwhile (an app's open, come_back) is theirs now.
+                if me.node.session(&id).is_some_and(|s| !s.is_closed()) {
+                    break;
+                }
+                match me.reach(&id) {
+                    Ok(session) => {
+                        log!("{label}: reached again ({})", session.name);
+                        break;
+                    }
+                    Err(e) => {
+                        log!("{label}: not back yet ({e})");
+                        wait = (wait * 2).min(RECOVER_MOST);
+                    }
+                }
+            }
+            me.recovering.lock().unwrap().remove(&id);
+        });
+        if spawned.is_err() {
+            self.recovering.lock().unwrap().remove(&device);
+        }
+    }
+
+    /// A listener of the node's died (Event::ListenerDown): the daemon's own
+    /// (--listen) made again at the same address, tried each second (up to
+    /// RECOVER_MOST) until it is.
+    fn relisten(self: &Arc<Self>, kind: &'static str) {
+        let Some(address) = *self.listening.lock().unwrap() else {
+            return log!("the {kind} listener is down (the daemon listens for none)");
+        };
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("link-relisten".into()).spawn(move || {
+            let mut wait = Duration::from_secs(1);
+            while !me.node.is_closed() {
+                let made = if kind == "tcp" { me.node.listen(address) } else { me.node.listen_quic(address) };
+                match made {
+                    Ok(bound) => return log!("listening again at {bound} ({kind})"),
+                    Err(e) => log!("cannot listen again at {address} ({kind}): {e}"),
+                }
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(RECOVER_MOST);
+            }
+        });
     }
 
     /// An event to the apps that watch, never waiting on one: one that does
@@ -715,6 +974,7 @@ impl Daemon {
                     }
                     None => (Err("use: true or false".into()), None),
                 },
+                "rediscover" => (Ok(self.rediscover()), None),
                 "close" => {
                     if let Some(session) = request["device"].as_str().and_then(|d| self.node.session(d)) {
                         session.close();
@@ -807,6 +1067,7 @@ fn main() {
         match address.parse().map_err(|e| format!("{e}")).and_then(|a| node.listen(a).map_err(|e| e.to_string())) {
             Ok(bound) => {
                 log!("listening at {bound}");
+                *daemon.listening.lock().unwrap() = Some(bound);
                 match node.listen_quic(bound) {
                     Ok(quic) => log!("QUIC at {quic}"),
                     Err(e) => log!("no QUIC at {bound}: {e}"),
@@ -823,6 +1084,13 @@ fn main() {
         }
     };
     log!("apps at {}", socket.display());
+    // The networks watched: a change of address wakes the rediscovery by itself.
+    let networks = daemon.clone();
+    let _ = std::thread::Builder::new().name("link-netlink".into()).spawn(move || watch_networks(networks));
+    // systemd's watchdog, if the unit has one.
+    let watched = daemon.clone();
+    let watched_socket = socket.clone();
+    let _ = std::thread::Builder::new().name("link-watchdog".into()).spawn(move || watch_daemon(watched, watched_socket));
     loop {
         match api::accept(&listener) {
             Ok(Some(client)) => {
@@ -834,6 +1102,61 @@ fn main() {
                 log!("accept: {e}");
                 std::thread::sleep(Duration::from_millis(100));
             }
+        }
+    }
+}
+
+/// The kernel's word of a network changed (netlink.rs) rediscovers, if the
+/// networks this PC is on are not what they were (virtual ones come and go
+/// with each container: not the tablet's).
+fn watch_networks(daemon: Arc<Daemon>) {
+    let watch = match netlink::Watch::open() {
+        Ok(watch) => watch,
+        Err(e) => return log!("the networks are not watched: {e}"),
+    };
+    let mut known = netlink::snapshot(&plusone_link::sys::networks());
+    loop {
+        if let Err(e) = watch.changed() {
+            return log!("the networks are not watched any more: {e}");
+        }
+        let now = netlink::snapshot(&plusone_link::sys::networks());
+        if now != known {
+            log!("the networks changed: {}", if now.is_empty() { "none".to_owned() } else { now.join(", ") });
+            known = now;
+            daemon.rediscover();
+        }
+    }
+}
+
+/// How long the idle thread may go without coming round before the daemon is
+/// taken for stuck (it comes each IDLE / 4).
+const REAP_STUCK: Duration = Duration::from_secs(3 * 15);
+
+/// Whether the daemon is well: its idle thread came round lately and it
+/// answers a request of its socket.
+fn well(daemon: &Daemon, socket: &Path) -> Result<(), String> {
+    let since = daemon.reaped.lock().unwrap().elapsed();
+    if since > REAP_STUCK {
+        return Err(format!("the idle thread has not come round in {} s", since.as_secs()));
+    }
+    watchdog::answers(socket, Duration::from_secs(5))
+}
+
+/// WATCHDOG=1 to systemd each half of its WatchdogSec while the daemon is
+/// well: one that is not is killed and started again (watchdog.rs).
+fn watch_daemon(daemon: Arc<Daemon>, socket: PathBuf) {
+    let Some(period) = watchdog::period(std::env::var("WATCHDOG_USEC").ok().as_deref(),
+                                        std::env::var("WATCHDOG_PID").ok().as_deref(), std::process::id()) else { return };
+    let Ok(notify) = std::env::var("NOTIFY_SOCKET") else { return };
+    loop {
+        std::thread::sleep(period);
+        match well(&daemon, &socket) {
+            Ok(()) => {
+                if let Err(e) = watchdog::notify(&notify, "WATCHDOG=1") {
+                    log!("the watchdog is not told: {e}");
+                }
+            }
+            Err(e) => log!("not well ({e}): the watchdog is left to bark"),
         }
     }
 }
@@ -988,8 +1311,12 @@ mod tests {
         drop(silent);
     }
 
+    /// Held by the tests that count the threads named so, or leave one: the count is the process's.
+    static COME_BACK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_tablet_away_is_reached_for_by_one_thread() {
+        let _alone = COME_BACK.lock().unwrap_or_else(|e| e.into_inner());
         // Each detach of a session started a thread reaching for the
         // tablet each second: a session flapping left several at once.
         let (daemon, tablet) = paired_daemon("away");
@@ -1318,6 +1645,162 @@ mod tests {
             assert_eq!(ask(&app, json!({"op": "close", "device": id}))["ok"], true);
             events_until(&watching, &["gone"]);
         }
+        daemon.node.close();
+        tablet.close();
+    }
+
+    #[test]
+    fn only_a_session_in_use_that_ended_for_want_of_a_path_is_reached_for_again() {
+        let no_path = format!("{} 60 s", plusone_link::session::NO_PATH);
+        assert!(wants_recovery(true, &no_path));
+        assert!(!wants_recovery(false, &no_path), "idle: nothing wakes the tablet's Wi-Fi");
+        for reason in ["closed here", "closed by the other side", "over as it began"] {
+            assert!(!wants_recovery(true, reason), "{reason}: on purpose");
+        }
+    }
+
+    #[test]
+    fn a_tablet_whose_session_ended_in_use_is_reached_for_again_where_it_is() {
+        // The PC and the tablet moved, the tablet woke minutes after the PC:
+        // the session ended after RESUME_WAIT_IN_USE and no thread of the daemon
+        // reached for the tablet any more, till an app asked (and the app was gone
+        // too: all restarted by hand).
+        let (daemon, tablet) = paired_daemon("recover");
+        let device = daemon.node.session("x").map_or_else(
+            || paired(&daemon.config).keys().next().unwrap().clone(), |s| s.peer.clone());
+        let address = tablet.listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        daemon.reached(&device, address);
+        daemon.recover(device.clone());
+        daemon.recover(device.clone());  // once
+        assert_eq!(daemon.recovering.lock().unwrap().len(), 1);
+        until("reached again", Duration::from_secs(10), || daemon.node.session(&device).is_some_and(|s| s.path().is_some()));
+        until("the recovery over", Duration::from_secs(2), || daemon.recovering.lock().unwrap().is_empty());
+        daemon.node.close();
+        tablet.close();
+    }
+
+    #[test]
+    fn a_session_in_use_losing_its_path_for_good_starts_the_recovery_and_one_closed_does_not() {
+        let _alone = COME_BACK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, tablet) = paired_daemon("in-use");
+        tablet.serve("sink", 1, |_| {});
+        let (device, cut) = bluetooth(&daemon, &tablet);
+        std::thread::sleep(Duration::from_millis(400));  // the session's own events (up, path) told first
+        let session = daemon.node.session(&device).unwrap();
+        let _channel = session.open("sink", "c", Class::Control).unwrap();
+        daemon.event(Event::Detached(session.clone()));
+        assert!(daemon.in_use.lock().unwrap().contains(&device));
+        daemon.event(Event::Moved(session.clone()));
+        assert!(daemon.in_use.lock().unwrap().is_empty(), "a path again");
+        daemon.event(Event::Detached(session.clone()));
+        daemon.event(Event::Gone(device.clone(), "closed here".into()));
+        assert!(daemon.recovering.lock().unwrap().is_empty(), "closed on purpose");
+        daemon.event(Event::Detached(session.clone()));
+        daemon.event(Event::Gone(device.clone(), format!("{} 60 s", plusone_link::session::NO_PATH)));
+        assert!(daemon.recovering.lock().unwrap().contains(&device), "no recovery");
+        drop(cut);
+        daemon.node.close();  // the recovery ends at its next look
+        tablet.close();
+        until("the recovery over", Duration::from_secs(15), || daemon.recovering.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rediscovering_closes_the_sessions_with_no_path_and_forgets_nothing_it_cannot_tell() {
+        let _alone = COME_BACK.lock().unwrap_or_else(|e| e.into_inner());
+        let (daemon, tablet) = paired_daemon("rediscover");
+        let (device, cut) = bluetooth(&daemon, &tablet);
+        let (app, _served) = app(&daemon);
+        // A path alive is kept (the kick tries it: the tablet answers).
+        let reply = ask(&app, json!({"op": "rediscover"}));
+        assert_eq!((reply["ok"].clone(), reply["dropped"].clone()), (json!(true), json!(0)), "{reply}");
+        assert!(daemon.node.session(&device).is_some_and(|s| !s.is_closed()));
+        cut.shutdown(std::net::Shutdown::Both).unwrap();
+        until("the path lost", Duration::from_secs(2), || daemon.node.session(&device).is_some_and(|s| s.path().is_none()));
+        // Tells nothing of an address it cannot say is of another network (none up here).
+        daemon.reached(&device, "10.151.253.132:47101".parse().unwrap());
+        let started = std::time::Instant::now();
+        let reply = ask(&app, json!({"op": "rediscover"}));
+        assert!(started.elapsed() < Duration::from_secs(2), "answered after {:?}", started.elapsed());
+        assert_eq!(reply["dropped"], 1, "{reply}");
+        assert!(daemon.node.session(&device).is_none_or(|s| s.is_closed()), "a session with no path kept");
+        assert!(daemon.remembered().get(&device).is_some(), "an address forgotten with no network to tell");
+        daemon.node.close();
+        tablet.close();
+    }
+
+    #[test]
+    fn a_kick_resets_the_ble_rate_limit_and_so_does_a_sleep() {
+        let daemon = daemon("kick-ble");
+        let now = std::time::Instant::now();
+        assert!(daemon.ble_due("a", now) && !daemon.ble_due("a", now));
+        daemon.kicked();
+        assert!(daemon.ble_due("a", now), "a kick leaves the rate limit");
+        assert!(!daemon.ble_due("a", now));
+        daemon.resume_ble.pretend(Duration::from_secs(3 * 24 * 3600));
+        assert!(daemon.ble_due("a", now), "the machine slept: the last look is of another place");
+        daemon.resume.pretend(Duration::from_secs(10));
+        daemon.check_resume();
+        assert!(daemon.resume.slept().is_none(), "told once");
+        daemon.node.close();
+    }
+
+    #[test]
+    fn opening_waits_for_a_tablet_that_is_not_found_yet_instead_of_failing_for_good() {
+        // Only an address of a network left is known (here: nothing listens
+        // there yet) and mDNS hears nothing: the tablet comes up a moment later.
+        let (daemon, tablet) = paired_daemon("within");
+        let device = paired(&daemon.config).keys().next().unwrap().clone();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        daemon.reached(&device, address);
+        let asking = {
+            let daemon = daemon.clone();
+            let device = device.clone();
+            std::thread::spawn(move || daemon.session_within(&device, Duration::from_secs(12)).map(|s| s.peer.clone()))
+        };
+        std::thread::sleep(Duration::from_millis(1500));
+        tablet.listen(address).unwrap();
+        assert_eq!(asking.join().unwrap(), Ok(device.clone()));
+        // And not for ever, nor for what is not paired.
+        daemon.node.close();
+        let started = std::time::Instant::now();
+        assert!(daemon.session_within(&"c".repeat(64), Duration::from_secs(30)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2), "a device not paired waited for");
+        tablet.close();
+    }
+
+    #[test]
+    fn a_listener_that_died_is_made_again_at_its_address() {
+        let (daemon, tablet) = paired_daemon("relisten");
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        *daemon.listening.lock().unwrap() = Some(address);
+        daemon.event(Event::ListenerDown("tcp"));
+        until("listening again", Duration::from_secs(5), || std::net::TcpStream::connect(address).is_ok());
+        let session = tablet.connect(address, Duration::from_secs(2)).unwrap();
+        assert!(!session.peer.is_empty());
+        daemon.node.close();
+        tablet.close();
+    }
+
+    #[test]
+    fn the_watchdog_hears_a_daemon_that_answers_and_not_a_stuck_one() {
+        let (daemon, tablet) = paired_daemon("well");
+        let folder = folder("well-socket");
+        let path = folder.join("link");
+        let listener = api::listen(&path).unwrap();
+        let serving = daemon.clone();
+        std::thread::spawn(move || {
+            while let Ok(Some(client)) = api::accept(&listener) {
+                let daemon = serving.clone();
+                std::thread::spawn(move || daemon.client(client));
+            }
+        });
+        assert_eq!(well(&daemon, &path), Ok(()));
+        *daemon.reaped.lock().unwrap() = std::time::Instant::now() - REAP_STUCK - Duration::from_secs(5);
+        assert!(well(&daemon, &path).is_err_and(|e| e.contains("idle thread")), "an idle thread stuck taken for well");
         daemon.node.close();
         tablet.close();
     }

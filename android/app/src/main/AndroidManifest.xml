@@ -22,6 +22,10 @@
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Not put to sleep by Android's battery limits (Doze, One UI's deep sleep): the PC finds the tablet
+         after days idle, and the service may restart itself from the background (Revival). Asked in a system
+         dialog from the main screen, never on its own. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Updates the paired PC hands over: installed by the app, without a
          question once it is the app that installed itself (Updates.kt). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -139,6 +143,10 @@
 
         <receiver
             android:name=".UpdateReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".RevivalReceiver"
             android:exported="false" />
 
         <receiver

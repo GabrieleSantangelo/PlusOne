@@ -1585,6 +1585,7 @@ def describe(stats):
 
 
 LOOK = 15  # s an app not found yet is looked for (a sleeping tablet's Wi-Fi answers mDNS late)
+LOOK_BRIEFLY = 3  # s an app not found yet is looked for by an AppDisplay that is not patient
 LOOK_EVERY = 1  # s between looks: the discovery's refresh asks again each time
 
 
@@ -1600,12 +1601,16 @@ class AppDisplay:
     asked for is not at them: another tablet). Callbacks run on the main
     loop: on_started((width, height, fps), tablet's screen),
     on_ended(error or None, started), on_paused(paused)."""
+    patient = True  # (see __init__)
 
     def __init__(self, targets, app_id, mode, bitrate, encoder, touch=True, test=False, preview=False,
-                 on_started=None, on_ended=None, on_paused=None, find=None):
-        """find(): where the app is now (asked again while it is looked for)."""
+                 on_started=None, on_ended=None, on_paused=None, find=None, patient=True):
+        """find(): where the app is now (asked again while it is looked for). patient: it is looked for SEARCH_FOR
+        seconds (LOOK without the daemon); not: one try (the engine, looking for a tablet lost for a long while,
+        tries again by itself, slowly: engine.reconnect_after)."""
         self.targets, self.app_id, self.mode = targets, app_id, mode
         self.find = find
+        self.patient = patient
         self.bitrate, self.encoder, self.touch, self.test = bitrate, encoder, touch, test
         self.preview = preview
         self.on_started = on_started or (lambda mode, screen: None)
@@ -1692,7 +1697,7 @@ class AppDisplay:
         """_over_the_link(), and again every SEARCH_EVERY seconds for SEARCH_FOR while the daemon is
         there and the tablet paired but does not answer: each try reaches it anew (the addresses it had,
         then mDNS, then Bluetooth LE), so a tablet that moved to another address is found."""
-        deadline = time.monotonic() + SEARCH_FOR
+        deadline = time.monotonic() + (SEARCH_FOR if self.patient else 0)
         tries = 0
         while True:
             tries += 1
@@ -1769,7 +1774,7 @@ class AppDisplay:
         """Targets not tried yet, as find() says them, within LOOK seconds."""
         if self.find is None:
             return []
-        until = time.monotonic() + LOOK
+        until = time.monotonic() + (LOOK if self.patient else LOOK_BRIEFLY)
         while not self._stopped.is_set():
             more = [t for t in self.find() if t not in tried]
             if more or time.monotonic() >= until:

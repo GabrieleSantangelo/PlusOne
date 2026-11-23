@@ -35,10 +35,16 @@ class MdnsAnnouncer(private val context: Context, private val serviceType: Strin
     }
 
     /** Again, as things are now: the quarter of an hour turned, a PC was
-     * paired or forgotten, pairing opened or shut. */
+     * paired or forgotten, pairing opened or shut, the tablet on another
+     * network (the mDNS stack may have lost it, or never had it: a registration
+     * made with no network, say, which Android refused). */
     fun refresh() {
         if (last != null) register()
     }
+
+    /** Announced once and not now: the registration was refused (or could not be asked for) and
+     * nothing asked again. */
+    val needsRetry: Boolean get() = synchronized(this) { !stopped && last != null && registration == null }
 
     private fun register() {
         val (where, who) = last ?: return
@@ -71,7 +77,12 @@ class MdnsAnnouncer(private val context: Context, private val serviceType: Strin
             if (stopped) return
             registration?.let { runCatching { nsd.unregisterService(it) } }
             registration = listener
-            nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+            try {
+                nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+            } catch (e: Exception) {  // refused at once (too many listeners, a bad record): needsRetry says, asked again later
+                Log.e(TAG, "mDNS registration not asked for: $e")
+                registration = null
+            }
         }
     }
 

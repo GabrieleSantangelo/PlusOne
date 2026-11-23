@@ -45,6 +45,10 @@ pub enum Event {
     /// The device said where it can be reached, or that it moved to other
     /// networks (session.addresses()).
     Net(Arc<Session>),
+    /// A listener of ours died (not closed by us): "tcp" (its thread, on
+    /// an error no retry mends) or "quic" (its endpoint's driver). The
+    /// device that owns the node listens again (listen(), listen_quic()).
+    ListenerDown(&'static str),
 }
 
 pub(crate) struct NodeInner {
@@ -56,7 +60,8 @@ pub(crate) struct NodeInner {
     served: Mutex<HashMap<String, (u32, Handler)>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     events: Mutex<Option<Arc<dyn Fn(Event) + Send + Sync>>>,
-    listeners: Mutex<Vec<TcpListener>>,
+    listeners: Mutex<Vec<(u64, TcpListener)>>,
+    next_listener: std::sync::atomic::AtomicU64,
     /// The port the first listener took (0: none), where the other side
     /// dials us at the addresses we tell it (set_addresses).
     port: std::sync::atomic::AtomicU16,
@@ -68,6 +73,8 @@ pub(crate) struct NodeInner {
     quic: Mutex<Option<crate::quic::Endpoint>>,
     /// Where we take QUIC (0: we do not), said in our hello.
     quic_port: std::sync::atomic::AtomicU16,
+    /// Whether the QUIC endpoint listens (listen_quic()), not only dials.
+    quic_listening: AtomicBool,
     /// Our TCP paths to a device that takes QUIC move to it (upgrade_to_quic).
     quic_upgrade: AtomicBool,
     /// Video's groups and the session's messages on QUIC streams of their
@@ -188,9 +195,40 @@ impl NodeInner {
         self.add(established)
     }
 
+    /// The QUIC endpoint's driver is gone (quinn's I/O error ended it): the
+    /// one kept is dropped, so the next dial makes another, and if it was
+    /// the listening one, its owner is told.
+    fn quic_down(&self, endpoint: &crate::quic::Endpoint) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let was_listening = {
+            let mut quic = self.quic.lock().unwrap();
+            if !quic.as_ref().is_some_and(|kept| kept.same(endpoint)) {
+                return;  // another has taken its place already (listened again)
+            }
+            *quic = None;
+            self.quic_listening.swap(false, Ordering::SeqCst)
+        };
+        log!("the QUIC endpoint is down");
+        if was_listening {
+            self.event(Event::ListenerDown("quic"));
+        }
+    }
+
     fn connect_quic(self: &Arc<Self>, address: SocketAddr, timeout: Duration, kind: &str) -> Result<Arc<Session>, String> {
         let endpoint = self.quic_endpoint().map_err(|e| e.to_string())?;
-        let (stream, quic) = crate::quic::dial(&endpoint, &self.client, address, timeout)?;
+        let dialed = match crate::quic::dial(&endpoint, &self.client, address, timeout) {
+            // Its driver died under it (it kept the endpoint for ever, dead):
+            // another, once.
+            Err(e) if e == crate::quic::ENDPOINT_STOPPING => {
+                self.quic_down(&endpoint);
+                let endpoint = self.quic_endpoint().map_err(|e| e.to_string())?;
+                crate::quic::dial(&endpoint, &self.client, address, timeout)
+            }
+            other => other,
+        };
+        let (stream, quic) = dialed?;
         let name = rustls::pki_types::ServerName::try_from("plus-one.invalid").unwrap();
         let conn = rustls::ClientConnection::new(self.client.clone(), name).map_err(|e| e.to_string())?;
         let mut established = match session::establish(conn.into(), addressed(stream, &quic), true, self.hello(), kind,
@@ -291,6 +329,29 @@ impl NodeInner {
     }
 }
 
+/// An accept() error that no retry mends: its socket is gone.
+fn listener_gone(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EFAULT))
+}
+
+/// A TCP listener's thread ending: told, unless the node is closed.
+struct TcpDown {
+    node: Arc<NodeInner>,
+    id: u64,
+}
+
+impl Drop for TcpDown {
+    fn drop(&mut self) {
+        if self.node.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        // Its dead socket let go of: the same address can be bound again.
+        self.node.listeners.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _)| *id != self.id);
+        log!("the TCP listener is down");
+        self.node.event(Event::ListenerDown("tcp"));
+    }
+}
+
 #[derive(Clone)]
 pub struct Node(Arc<NodeInner>);
 
@@ -309,11 +370,13 @@ impl Node {
             sessions: Mutex::default(),
             events: Mutex::default(),
             listeners: Mutex::default(),
+            next_listener: std::sync::atomic::AtomicU64::new(0),
             port: std::sync::atomic::AtomicU16::new(0),
             addresses: Mutex::default(),
             gate: crate::gate::Gate::new(),
             quic: Mutex::default(),
             quic_port: std::sync::atomic::AtomicU16::new(0),
+            quic_listening: AtomicBool::new(false),
             quic_upgrade: AtomicBool::new(false),
             streams: AtomicBool::new(crate::video_streams()),
             closed: AtomicBool::new(false),
@@ -382,19 +445,32 @@ impl Node {
     pub fn listen(&self, address: SocketAddr) -> std::io::Result<SocketAddr> {
         let listener = TcpListener::bind(address)?;
         let bound = listener.local_addr()?;
-        self.0.listeners.lock().unwrap().push(listener.try_clone()?);
+        let id = self.0.next_listener.fetch_add(1, Ordering::SeqCst);
+        self.0.listeners.lock().unwrap().push((id, listener.try_clone()?));
         let _ = self.0.port.compare_exchange(0, bound.port(), Ordering::SeqCst, Ordering::SeqCst);
         let node = self.0.clone();
         std::thread::Builder::new().name("link-listen".into()).spawn(move || {
+            // However this ends but by close(): the listener is down (a
+            // panic too), told, for its owner to listen again.
+            let _down = TcpDown { node: node.clone(), id };
             for tcp in listener.incoming() {
                 if node.closed.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(tcp) = tcp else {
-                    // Out of descriptors, say: the connection waits, and so
-                    // does this, not spinning meanwhile.
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
+                let tcp = match tcp {
+                    Ok(tcp) => tcp,
+                    // Its socket gone (EBADF, EINVAL: shut down, or closed
+                    // under it): no accept will ever work again.
+                    Err(e) if listener_gone(&e) => {
+                        log!("{bound}: the listener failed ({e})");
+                        break;
+                    }
+                    Err(_) => {
+                        // Out of descriptors, say: the connection waits, and so
+                        // does this, not spinning meanwhile.
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
                 };
                 // Anyone on the network can connect: the gate says who may
                 // now (dropped unanswered).
@@ -419,6 +495,24 @@ impl Node {
         Ok(bound)
     }
 
+    /// Every path of every session tried at once (Session::kick): the
+    /// machine slept, or the network changed under it.
+    pub fn kick(&self) {
+        for session in self.sessions() {
+            session.kick();
+        }
+    }
+
+    /// Our addresses told to every session again, though they did not
+    /// change (set_addresses tells only a change): a PC that lost the way
+    /// to the app asks to hear it, and a session with no path holds it for
+    /// the next one.
+    pub fn resend_addresses(&self) {
+        for session in self.sessions() {
+            self.0.tell_addresses(&session);
+        }
+    }
+
     /// Whether our hellos say we take Video's groups and the session's
     /// messages on QUIC streams of their own (lib.rs video_streams: on
     /// unless PLUSONE_LINK_VIDEO_STREAMS=0). Off, neither goes so either
@@ -439,9 +533,14 @@ impl Node {
     pub fn listen_quic(&self, address: SocketAddr) -> std::io::Result<SocketAddr> {
         let endpoint = crate::quic::endpoint(address, Some(&self.0.server))?;
         let bound = endpoint.local_addr()?;
+        // Takes the place of the one kept (a dead one's, or the dialing one's): not
+        // closed, its connections (if it has any) go on.
         *self.0.quic.lock().unwrap() = Some(endpoint.clone());
         self.0.quic_port.store(bound.port(), Ordering::SeqCst);
+        self.0.quic_listening.store(true, Ordering::SeqCst);
         let node = self.0.clone();
+        let down = self.0.clone();
+        let this = endpoint.clone();
         crate::quic::listen(endpoint, self.0.server.clone(), self.0.gate.clone(), session::HANDSHAKE_WHOLE,
                             move |stream, quic| {
             let from = quic.conn.remote_address();
@@ -452,7 +551,7 @@ impl Node {
             if let Err(e) = node.accept_quic(stream, quic) {
                 log!("{from}: no session by QUIC ({e})");
             }
-        });
+        }, move || down.quic_down(&this));
         Ok(bound)
     }
 
@@ -483,7 +582,7 @@ impl Node {
         let sessions = self.0.sessions.lock().unwrap();
         self.0.closed.store(true, Ordering::SeqCst);
         drop(sessions);
-        for listener in self.0.listeners.lock().unwrap().drain(..) {
+        for (_, listener) in self.0.listeners.lock().unwrap().drain(..) {
             // A listening socket shut down: its accept() returns at once.
             crate::sys::shutdown(listener.as_raw_fd());
         }
@@ -664,5 +763,64 @@ mod tests {
         assert!(pc.sessions().is_empty(), "a session over, kept");
         pc.close();
         tablet.close();
+    }
+
+    /// What node tells of its listeners down.
+    fn told_down(node: &Node) -> mpsc::Receiver<&'static str> {
+        let (tell, told) = mpsc::channel();
+        node.on_event(move |event| {
+            if let Event::ListenerDown(kind) = event {
+                let _ = tell.send(kind);
+            }
+        });
+        told
+    }
+
+    #[test]
+    fn a_tcp_listener_that_dies_is_told_and_can_listen_again() {
+        // Its socket gone under it: accept() failed for ever, retried each 100 ms,
+        // and the device was never reached again till the app restarted.
+        let (id, fingerprint) = identity();
+        let node = Node::new("pc", &id, trusting(fingerprint)).unwrap();
+        let told = told_down(&node);
+        let bound = node.listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        crate::sys::shutdown(node.0.listeners.lock().unwrap()[0].1.as_raw_fd());
+        assert_eq!(told.recv_timeout(Duration::from_secs(3)), Ok("tcp"));
+        assert!(node.0.listeners.lock().unwrap().is_empty(), "a dead listener kept");
+        node.listen(bound).expect("the same address, again");
+        // Closed by us: not down.
+        node.close();
+        assert_eq!(told.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout));
+    }
+
+    #[test]
+    fn a_quic_endpoint_that_dies_is_told_and_can_listen_again() {
+        let (id, fingerprint) = identity();
+        let node = Node::new("pc", &id, trusting(fingerprint)).unwrap();
+        let told = told_down(&node);
+        let bound = node.listen_quic("127.0.0.1:0".parse().unwrap()).unwrap();
+        node.0.quic.lock().unwrap().as_ref().unwrap().close();  // as its driver's end would
+        assert_eq!(told.recv_timeout(Duration::from_secs(3)), Ok("quic"));
+        // Its socket let go of once quinn's driver is (a moment): tried till then.
+        let started = Instant::now();
+        while let Err(e) = node.listen_quic(bound) {
+            assert!(started.elapsed() < Duration::from_secs(5), "the same address, again: {e}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        node.close();
+        assert_eq!(told.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout));
+    }
+
+    #[test]
+    fn a_dead_endpoint_kept_for_dialing_is_made_again() {
+        // The endpoint dialed from, made once and kept: its driver gone, every
+        // QUIC dial after it failed (EndpointStopping) for the node's life.
+        let (id, fingerprint) = identity();
+        let node = Node::new("pc", &id, trusting(fingerprint)).unwrap();
+        assert!(node.connect_quic("127.0.0.1:9".parse().unwrap(), Duration::from_millis(300), "lan").is_err());
+        node.0.quic.lock().unwrap().as_ref().unwrap().close();
+        let again = node.connect_quic("127.0.0.1:9".parse().unwrap(), Duration::from_millis(300), "lan");
+        assert!(again.is_err_and(|e| !e.contains("stopping")), "a dead endpoint dialed from again");
+        node.close();
     }
 }

@@ -90,6 +90,9 @@
     <string name="ready">Ready</string>
     <string name="heading_waiting">To sign</string>
     <string name="always_ready">Always ready</string>
+    <string name="unrestricted">Not put to sleep</string>
+    <string name="unrestricted_on">Android does not limit Plus One in the background: the PC finds this tablet again after days idle, on another network too.</string>
+    <string name="unrestricted_off">Android may put Plus One to sleep after a while idle, and then the PC no longer finds this tablet. Allow it to run without battery limits.</string>
     <string name="open_by_itself">Open PDFs by themselves</string>
     <string name="paired_none_title">None yet</string>
     <string name="forget_title">Forget %1$s?</string>

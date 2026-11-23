@@ -164,6 +164,19 @@ class Nearby:
         self._forget()
         self.known = False
 
+    def rescan(self):
+        """On the main loop: the PC woke from suspend, or its network changed: what Avahi told before is no
+        longer known to hold (the browsers' cache may be of the network before, a tablet gone without an
+        ItemRemove, the resolvers' addresses old). Everything is let go and asked for anew: the browsers made
+        again are told what is there now, and ask the network. Nothing listed meanwhile (present() has no
+        telling until Avahi answers)."""
+        if self.bus is None:
+            return
+        log("nearby: asked again (resume, or another network)")
+        self.stop()
+        self.start()
+        self.on_change()  # what was listed is not any more
+
     def _forget(self):
         self._browsers = []
         self._followed.clear()  # Avahi gone (or stopped): its resolvers with it

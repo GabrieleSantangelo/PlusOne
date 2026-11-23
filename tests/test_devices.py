@@ -1777,3 +1777,19 @@ def test_the_tablets_word_reaches_the_three_devices():
         setattr(manager, name, types.SimpleNamespace(presence_changed=lambda present, name=name: told.append((name, present))))
     manager._presence_changed(True)
     assert told == [("camera", True), ("microphone", True), ("speakers", True)]
+
+
+def test_a_resume_or_a_sighting_asks_the_tablet_at_once_not_at_the_probes_turn():
+    asked = []
+    group = devices.Devices(FakeApp())
+    group.presence = types.SimpleNamespace(present=False, nudge=lambda: asked.append("nudge"))
+    group.nudge()
+    group.sighted()  # (the tablet did not answer: asked)
+    assert asked == ["nudge", "nudge"]
+    group.presence.present = True
+    group.sighted()  # (it answers: nothing to hurry)
+    group.nudge()    # (a resume: its probe is of the network before, whatever it says)
+    assert asked == ["nudge", "nudge", "nudge"]
+    group.presence = None
+    group.nudge()
+    group.sighted()

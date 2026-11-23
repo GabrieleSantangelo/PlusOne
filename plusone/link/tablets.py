@@ -15,22 +15,29 @@ def on_link(host):
     """The address is on a network this PC is on now (in the subnet of one of
     its interfaces that is up): one learnt on another network is not tried
     there (15/11: 10.151.253.132 from the network of before, tried for 5 s
-    at home). True when there is no telling."""
+    at home). True when there is no telling: also while no interface has an
+    address of a network yet (a PC just woken, its Wi-Fi not joined, only a
+    link-local address): that is no other network, the one of before is
+    about to be joined, and the address is not forgotten for it."""
     try:
         address = ipaddress.ip_address(host)
         found = json.loads(subprocess.run(["ip", "-j", "address", "show", "up"], capture_output=True,
                                           text=True, timeout=2, check=True).stdout)
     except (ValueError, OSError, subprocess.SubprocessError):
         return True
+    networked = False
     for interface in found:
         for entry in interface.get("addr_info", ()):
             try:
-                net = ipaddress.ip_interface(f"{entry['local']}/{entry['prefixlen']}").network
+                here = ipaddress.ip_interface(f"{entry['local']}/{entry['prefixlen']}")
             except (KeyError, ValueError):
                 continue
-            if address in net and not net.is_loopback:
+            if here.ip.is_loopback or here.ip.is_link_local:
+                continue
+            networked = True
+            if address in here.network:
                 return True
-    return False
+    return not networked
 
 
 @dataclass(frozen=True)

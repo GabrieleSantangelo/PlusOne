@@ -11,6 +11,7 @@ mod cc;
 pub use cc::fuzz as fuzz_controller;
 mod dscp;
 pub mod ble;
+pub mod clock;
 pub mod frame;
 mod gate;
 pub mod groups;

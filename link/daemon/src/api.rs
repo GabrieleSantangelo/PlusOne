@@ -48,6 +48,23 @@ pub fn listen(path: &Path) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
+/// A connection to the socket at path, as an app's: its reads and writes
+/// waiting within that long at most.
+pub fn connect(path: &Path, within: Duration) -> io::Result<OwnedFd> {
+    let fd = check(unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) })?;
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let wait = libc::timeval { tv_sec: within.as_secs() as libc::time_t, tv_usec: within.subsec_micros() as libc::suseconds_t };
+    for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        check(unsafe {
+            libc::setsockopt(fd, libc::SOL_SOCKET, option, &wait as *const libc::timeval as *const libc::c_void,
+                             std::mem::size_of::<libc::timeval>() as libc::socklen_t)
+        })?;
+    }
+    let (address, length) = address(path)?;
+    check(unsafe { libc::connect(fd, &address as *const libc::sockaddr_un as *const libc::sockaddr, length) })?;
+    Ok(socket)
+}
+
 /// The next app, if it is this user's (anyone else's is shut out).
 pub fn accept(listener: &OwnedFd) -> io::Result<Option<OwnedFd>> {
     let fd = check(unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) })?;

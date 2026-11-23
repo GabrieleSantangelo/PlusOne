@@ -111,3 +111,33 @@ def test_only_a_network_address_is_remembered(paired):
     kitchen = tablets.active()
     assert tablets.targets(kitchen) == [("usb", "R5CX", 47236), ("10.0.0.8", 47236)]
     assert paired.entries()[KITCHEN]["app_at"] == "10.0.0.8:47236"
+
+
+def test_a_pc_just_woken_with_no_network_yet_forgets_no_address(monkeypatch, paired):
+    # Right after a resume the Wi-Fi is not joined (no interface with an address, or only a link-local one): the
+    # presence probe asks for the tablet's targets every few seconds, and the address of the home network,
+    # remembered, was erased as "another network's" before the Wi-Fi was back.
+    import json
+    import subprocess
+
+    def interfaces(*addr_info):
+        up = [{"ifname": "lo", "addr_info": [{"local": "127.0.0.1", "prefixlen": 8}]},
+              {"ifname": "wlan0", "addr_info": list(addr_info)}]
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(up), ""))
+
+    on_link = link.tablets.on_link
+    interfaces()
+    assert on_link("192.168.1.112")
+    interfaces({"local": "169.254.7.7", "prefixlen": 16}, {"local": "fe80::1", "prefixlen": 64})
+    assert on_link("192.168.1.112")  # (only link-local: DHCP not done)
+    interfaces({"local": "10.151.253.5", "prefixlen": 24})
+    assert not on_link("192.168.1.112") and on_link("10.151.253.77")  # another network: positively not here
+
+    # Through targets(): the address stays across the wake, and goes only when another network is positively here.
+    paired.learn(KITCHEN, app_at="192.168.1.112:47236")
+    tablets = Tablets(Settings(), paired=paired, discovery=Nearby())
+    kitchen = tablets.active()
+    interfaces()
+    assert tablets.targets(kitchen) == [("192.168.1.112", 47236)]
+    interfaces({"local": "10.151.253.5", "prefixlen": 24})
+    assert tablets.targets(kitchen) == [] and paired.entries()[KITCHEN]["app_at"] == ""

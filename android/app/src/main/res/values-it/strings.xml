@@ -87,6 +87,9 @@
     <string name="ready">Pronto</string>
     <string name="heading_waiting">Da firmare</string>
     <string name="always_ready">Sempre pronto</string>
+    <string name="unrestricted">Mai in sospensione</string>
+    <string name="unrestricted_on">Android non limita Plus One in background: il PC ritrova questo tablet dopo giorni di inattività, anche su un\'altra rete.</string>
+    <string name="unrestricted_off">Android può mettere Plus One in sospensione dopo un po\' di inattività, e allora il PC non trova più questo tablet. Consenti di funzionare senza limiti di batteria.</string>
     <string name="open_by_itself">Apri da solo i PDF</string>
     <string name="paired_none_title">Ancora nessuno</string>
     <string name="forget_title">Dimenticare %1$s?</string>

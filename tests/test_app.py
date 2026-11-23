@@ -196,3 +196,63 @@ def test_busy_is_told_over_d_bus():
         invocation = types.SimpleNamespace(return_value=returned.append)
         app.PlusOneApp._dbus_method(running, None, None, app.OBJECT_PATH, app.INTERFACE, "Busy", None, invocation)
         assert [value.unpack() for value in returned] == [(busy,)]
+
+
+def _waking():
+    import types
+    from plusone import app
+    told = []
+    fake = types.SimpleNamespace(
+        discovery=types.SimpleNamespace(rescan=lambda: told.append("rescan")),
+        devices=types.SimpleNamespace(nudge=lambda: told.append("probe")),
+        controller=types.SimpleNamespace(nudge=lambda why: told.append(("desktop", why))))
+    return app, fake, told
+
+
+def test_a_short_resume_or_a_network_change_looks_for_the_tablet_at_once():
+    app, fake, told = _waking()
+    app.PlusOneApp._woke(fake, {"resume"}, 5.0)
+    assert told == ["rescan", "probe", ("desktop", "the PC woke")]
+    del told[:]
+    app.PlusOneApp._woke(fake, {"network"}, 0.0)
+    assert told == ["rescan", "probe", ("desktop", "the network changed")]
+
+
+def test_a_long_sleep_lets_go_of_the_links_sessions_before_looking_again(monkeypatch):
+    import threading
+    app, fake, told = _waking()
+    dropped = threading.Event()
+    monkeypatch.setattr(app, "plusone_link", object())
+    monkeypatch.setattr(app, "drop_sessions", lambda: (told.append("drop"), dropped.set()))
+    idle = []
+    monkeypatch.setattr(app.GLib, "idle_add", lambda callback, *a: idle.append(callback))
+    app.PlusOneApp._woke(fake, {"resume"}, 3 * 86400.0)
+    assert dropped.wait(2)
+    import time
+    deadline = time.time() + 2
+    while not idle and time.time() < deadline:
+        time.sleep(0.01)
+    # discovery asked at once; the probe and the desktop only once the stale sessions are gone
+    assert told == ["rescan", "drop"]
+    idle[0]()
+    assert told == ["rescan", "drop", "probe", ("desktop", "the PC woke")]
+
+
+def test_a_tablet_seen_on_the_network_hurries_what_looks_for_it():
+    import types
+    from plusone import app
+    told = []
+    tablet = types.SimpleNamespace(fingerprint="ab" * 32)
+    seen = [[("10.0.0.7", 47236)]]
+    fake = types.SimpleNamespace(
+        devices=types.SimpleNamespace(apply=lambda: told.append("apply"), sighted=lambda: told.append("probe")),
+        tablets=types.SimpleNamespace(active=lambda: tablet, addresses=lambda t: seen[0]),
+        controller=types.SimpleNamespace(sighted=lambda: told.append("desktop")),
+        _emit_properties=lambda: None, listeners=[],
+        tablet_updates=types.SimpleNamespace(check=lambda: None))
+    app.PlusOneApp._on_nearby(fake)
+    assert told == ["apply", "desktop", "probe"]
+    del told[:]
+    seen[0] = []  # (gone from the network: nothing to hurry)
+    app.PlusOneApp._on_nearby(fake)
+    assert told == ["apply"]

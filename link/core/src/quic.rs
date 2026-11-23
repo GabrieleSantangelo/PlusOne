@@ -395,7 +395,15 @@ pub(crate) struct Endpoint {
     marking: Arc<Marking>,
 }
 
+/// What dial() says of an endpoint whose driver is gone or that was closed.
+pub(crate) const ENDPOINT_STOPPING: &str = "the endpoint is stopping";
+
 impl Endpoint {
+    /// The same endpoint (clones of one).
+    pub(crate) fn same(&self, other: &Endpoint) -> bool {
+        Arc::ptr_eq(&self.marking, &other.marking)
+    }
+
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.quinn.local_addr()
     }
@@ -491,7 +499,10 @@ fn dial_with(endpoint: &Endpoint, client: &Arc<rustls::ClientConfig>, address: S
              cc: CcConfig) -> Result<(UnixStream, Quic), String> {
     let (config, cc) = client_config(client, cc)?;
     runtime().block_on(async {
-        let connecting = endpoint.quinn.connect_with(config, address, "plus-one.invalid").map_err(|e| e.to_string())?;
+        let connecting = endpoint.quinn.connect_with(config, address, "plus-one.invalid").map_err(|e| match e {
+            quinn::ConnectError::EndpointStopping => ENDPOINT_STOPPING.to_owned(),
+            e => e.to_string(),
+        })?;
         let conn = tokio::time::timeout(timeout, connecting).await.map_err(|_| "no answer".to_owned())?
             .map_err(|e| e.to_string())?;
         // The other side sees the stream once something goes on it: the
@@ -511,7 +522,7 @@ fn dial_with(endpoint: &Endpoint, client: &Arc<rustls::ClientConfig>, address: S
 /// start a handshake; the others are ignored (nothing back: a flood
 /// learns nothing).
 pub(crate) fn listen(endpoint: Endpoint, server: Arc<rustls::ServerConfig>, gate: Arc<Gate>, whole: Duration,
-                     on: impl Fn(UnixStream, Quic) + Send + Sync + 'static) {
+                     on: impl Fn(UnixStream, Quic) + Send + Sync + 'static, down: impl FnOnce() + Send + 'static) {
     let on = Arc::new(on);
     let crypto = match server_crypto(&server) {
         Ok(crypto) => crypto,
@@ -560,6 +571,8 @@ pub(crate) fn listen(endpoint: Endpoint, server: Arc<rustls::ServerConfig>, gate
                 }
             });
         }
+        // accept() ends with the endpoint: closed (ours), or its driver gone.
+        down();
     });
 }
 
@@ -682,7 +695,7 @@ mod tests {
         let paths = Mutex::new(paths);
         listen(endpoint, server, Gate::new(), Duration::from_secs(5), move |stream, quic| {
             let _ = paths.lock().unwrap().send((stream, quic));
-        });
+        }, || {});
         (tablet, address, came)
     }
 

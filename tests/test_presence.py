@@ -291,3 +291,60 @@ def test_the_connector_falls_back_on_the_link_of_before(monkeypatch):
     assert isinstance(probe, presence.LinkProbe) and probe.ping(1.0)
     assert made == [([("10.0.0.2", 1)], "a1b2")]
     assert presence.Connector()(([], "a1b2")) is None  # no address: nothing to try
+
+
+def test_a_tablet_away_for_long_is_asked_ever_more_seldom_and_a_nudge_asks_at_once():
+    # Days on another network: every RETRY seconds for ever kept the radio busy; the waits grow to RETRY_MOST.
+    watch = presence.Presence(lambda: None, lambda present: None)
+    waits = [watch.retry_after(n) for n in range(0, 12)]
+    assert waits[:6] == [presence.RETRY] * 6 and waits[6] == 2 * presence.RETRY
+    assert waits == sorted(waits) and max(waits) == presence.RETRY_MOST
+    # (a retry given, as the tests do, stays the wait)
+    assert presence.Presence(lambda: None, lambda present: None, retry=0.05).retry_after(40) == 0.05
+
+    tablet = Tablet()  # nothing to connect to
+    slow = presence.Presence(lambda: ([("10.0.0.2", 1)], "a1b2"), lambda present: None, connect=tablet.connect,
+                             every=0.05, wait=0.05, misses=2, retry=30)
+    try:
+        slow.want(True)
+        assert spin(lambda: len(tablet.wheres) == 1)
+        spin(lambda: False, timeout=0.2)
+        assert len(tablet.wheres) == 1  # it waits its 30 s
+        slow.nudge()  # the PC woke, or the tablet was seen
+        assert spin(lambda: len(tablet.wheres) == 2)
+    finally:
+        slow.stop()
+
+
+def test_a_nudge_drops_the_probe_of_the_network_before_and_asks_again_without_a_gap_in_between():
+    first, second = FakeProbe("pong"), FakeProbe("pong")
+    tablet = Tablet(first, second)
+    watch, told = make(tablet)
+    try:
+        watch.want(True)
+        assert spin(lambda: told)
+        watch.nudge()
+        assert first.closed.wait(1)
+        assert spin(lambda: second.pings)
+        spin(lambda: False, timeout=0.1)
+        assert tablet.made == [first, second]
+        assert [present for present, _thread in told] == [True] and watch.present  # not flickered off and on
+    finally:
+        watch.stop()
+
+
+def test_a_nudge_before_anything_is_wanted_starts_nothing():
+    tablet = Tablet(FakeProbe("pong"))
+    watch, told = make(tablet)
+    watch.nudge()
+    spin(lambda: False, timeout=0.1)
+    assert tablet.wheres == [] and watch._thread is None
+
+
+def test_a_session_that_never_got_a_pong_counts_as_away_for_the_waits():
+    # Connected to the daemon's stale session of the network before, but no pong: not "reached".
+    for script, reached in ((("miss",), False), (("pong", "break"), True), (("break",), False)):
+        tablet = Tablet(FakeProbe(*script))
+        watch = presence.Presence(lambda: ([], "a1b2"), lambda present: None, connect=tablet.connect, **FAST)
+        watch._wanted = True  # (what want(True) does, without the thread)
+        assert watch._session(watch._epoch) is reached

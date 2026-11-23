@@ -5,7 +5,8 @@
 //! - nativeSetPaired(handle, fingerprints): the PCs it trusts, as they change;
 //! - nativeRequest(handle, json): listen, connect, accept_fd (a session the
 //!   PC starts on a USB accessory's fd, bridged), accept_stream (on a
-//!   Bluetooth socket's, bridged by the app), open (the channel's
+//!   Bluetooth socket's, bridged by the app), kick (every path tried at once),
+//!   open (the channel's
 //!   descriptor in the answer's "fd", the caller's to own), serve, unserve,
 //!   devices, close;
 //! - nativeNext(handle, ms): the next event (a channel the PC opened, with
@@ -286,6 +287,17 @@ fn request(core: &Arc<Core>, request: &Value) -> Result<Value, String> {
             let told = request["addresses"].as_array().ok_or("no addresses")?;
             let addresses = told.iter().filter_map(|a| a.as_str()?.parse::<std::net::IpAddr>().ok()).collect();
             core.node.set_addresses(addresses);
+            // "force": told to every PC again though they did not change (a PC that
+            // lost the way here), and to those with no path, for the next one.
+            if request["force"].as_bool() == Some(true) {
+                core.node.resend_addresses();
+            }
+            Ok(json!({"ok": true}))
+        }
+        // Every path of every session tried at once (the tablet slept: the app's
+        // thaw detector says so): one not heard in about a second is lost.
+        "kick" => {
+            core.node.kick();
             Ok(json!({"ok": true}))
         }
         "connect" => {
@@ -420,6 +432,8 @@ fn start(env: &mut JNIEnv, name: JString, certificate: JByteArray, signer: JObje
             Event::Detached(session) => json!({"event": "detached", "device": session.peer}),
             Event::Gone(device, reason) => json!({"event": "gone", "device": device, "reason": reason}),
             Event::Net(_) => return,  // a PC says nothing of its networks
+            // The TCP listener's thread or the QUIC endpoint died: the app listens again.
+            Event::ListenerDown(kind) => json!({"event": "listener_down", "kind": kind}),
         };
         let _ = on_event.lock().unwrap().send(message);
     });

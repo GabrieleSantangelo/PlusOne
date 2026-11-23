@@ -128,9 +128,18 @@ class MainActivity : AppCompatActivity() {
                 refresh()
             }
         }
+        // Not limited by Android's battery saving (Doze, One UI's deep sleep): else the service is frozen or killed
+        // after days idle, and a tablet carried to another network is not found again until the app is opened.
+        val unrestricted = getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         section(R.string.heading_ready, listOf(
             Row(row(R.drawable.ic_ready, getString(R.string.always_ready),
                 getString(if (always.isChecked) R.string.always_on else R.string.always_off), always)) { always.toggle() },
+            Row(row(R.drawable.ic_ready, getString(R.string.unrestricted),
+                getString(if (unrestricted) R.string.unrestricted_on else R.string.unrestricted_off),
+                if (unrestricted) icon(R.drawable.ic_check, androidx.appcompat.R.attr.colorPrimary)
+                else button(getString(R.string.overlay_allow), Look.TONAL) { allowUnrestricted() })) {
+                if (!unrestricted) allowUnrestricted()
+            },
         ))
 
         val scroll = MaterialSwitch(this).apply {
@@ -359,6 +368,16 @@ class MainActivity : AppCompatActivity() {
     private fun section(title: Int, rows: List<Row>) {
         content.addView(sectionTitle(getString(title)))
         content.addView(group(rows))
+    }
+
+    /** Android's own question (one dialog): this app out of the battery limits. */
+    @android.annotation.SuppressLint("BatteryLife")
+    private fun allowUnrestricted() {
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        } catch (e: android.content.ActivityNotFoundException) {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
     }
 
     private fun allowOverlay() {

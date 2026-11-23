@@ -36,8 +36,9 @@ class CaptureHandler(private val service: CompanionService) : Handler {
         // Not let, or Android not asked yet: the user is asked here and now
         // (a notification, once a minute at most: the PC asks again every 10 s).
         fun ask(reason: String): Boolean {
-            val now = System.currentTimeMillis()
-            if (now - (asked[kind] ?: 0L) > ASK_AGAIN) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val before = asked[kind]
+            if (before == null || now - before > ASK_AGAIN) {
                 asked[kind] = now
                 Notifications.askDevice(service, kind, link.pc, link.fingerprint)
             }
@@ -199,12 +200,12 @@ class CaptureHandler(private val service: CompanionService) : Handler {
         private val stopped = ConcurrentHashMap<String, Triple<String, String, Long>>()  // kind -> (PC, use, when)
 
         fun stop(kind: String, pc: String, use: String) {
-            stopped[kind] = Triple(pc, use, System.currentTimeMillis())
+            stopped[kind] = Triple(pc, use, android.os.SystemClock.elapsedRealtime())
         }
 
         fun isStopped(kind: String, pc: String, use: String): Boolean {
             val (who, which, at) = stopped[kind] ?: return false
-            return who == pc && if (use.isEmpty()) System.currentTimeMillis() - at < STOP_HOLD else which == use
+            return who == pc && if (use.isEmpty()) android.os.SystemClock.elapsedRealtime() - at < STOP_HOLD else which == use
         }
     }
 }

@@ -252,7 +252,12 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val again = intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
         if (again && Options.alwaysReady(context)) {
-            CompanionService.start(context)
+            try {
+                CompanionService.start(context)
+            } catch (e: Exception) {  // not allowed from here: the revival alarm tries again
+                android.util.Log.w(CompanionService.TAG, "boot: the service did not start: $e")
+            }
+            Revival.schedule(context, Revival.SOON)
         }
         if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             Notifications.channels(context)  // (the service may not be started)

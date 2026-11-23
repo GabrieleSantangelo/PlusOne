@@ -66,9 +66,17 @@ class LinkCore(name: String, certificate: X509Certificate, key: PrivateKey) : Cl
     }
 
     /** The addresses of the networks the app is on, where a PC may dial it on
-     * the port it listens on (told to every PC with a session, by cable too). */
-    fun setAddresses(addresses: List<String>) {
-        request(JSONObject().put("op", "addresses").put("addresses", org.json.JSONArray(addresses)))
+     * the port it listens on (told to every PC with a session, by cable too). force: told again even
+     * if they are the same as before (a core that knows "force" does; an older one ignores it). */
+    fun setAddresses(addresses: List<String>, force: Boolean = false) {
+        request(JSONObject().put("op", "addresses").put("addresses", org.json.JSONArray(addresses))
+            .apply { if (force) put("force", true) })
+    }
+
+    /** Every path of every session looked at now (the core's own check, which finds a dead one in a moment):
+     * after the tablet slept or the network changed, whatever the sessions believed is not to be trusted. */
+    fun kick() {
+        request(JSONObject().put("op", "kick"))
     }
 
     /** A feature of the app's: the PC's channels for it to handler. */

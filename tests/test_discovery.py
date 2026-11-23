@@ -60,3 +60,15 @@ def test_sources_answer_as_one():
 def test_no_tablet_when_no_source_sees_one():
     assert not Discovery([Source(), Source()]).present()
     assert Discovery([Source(), Source(present=True)]).present()  # mDNS: no telling, say
+
+
+def test_a_rescan_reaches_the_sources_that_have_one():
+    class Rescanning(Source):
+        rescans = 0
+
+        def rescan(self):
+            self.rescans += 1
+
+    mdns, ble = Rescanning(), Source()  # (a source with nothing to forget has no rescan)
+    Discovery([mdns, ble]).rescan()
+    assert mdns.rescans == 1

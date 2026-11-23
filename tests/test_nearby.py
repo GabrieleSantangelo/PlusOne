@@ -208,3 +208,54 @@ def test_a_refresh_from_another_thread_is_done_on_the_main_loop(monkeypatch):
     assert len(nearby.bus.calls) == before and len(queued) == 1  # nothing touched from there
     queued[0]()
     assert nearby.bus.calls[-1][3] == "ResolveService"
+
+
+def test_a_rescan_forgets_what_avahi_told_before_and_browses_anew(monkeypatch):
+    # The PC woke on another network: the tablets listed (and the address of each) are of the one before, and
+    # an ItemRemove that never came would keep them for ever: all is let go and asked for again.
+    from plusone.link import nearby as module
+
+    class RescanBus(Bus):
+        def __init__(self):
+            super().__init__()
+            self.subscribed, self.unsubscribed = [], []
+
+        def signal_subscribe(self, *args):
+            self.subscribed.append(args)
+            return len(self.subscribed)
+
+        def signal_unsubscribe(self, id_):
+            self.unsubscribed.append(id_)
+
+    fresh = RescanBus()
+    monkeypatch.setattr(module.Gio, "bus_get_sync", lambda *a: fresh)
+    monkeypatch.setattr(module.Gio, "bus_watch_name_on_connection", lambda *a: 7)
+    monkeypatch.setattr(module.Gio, "bus_unwatch_name", lambda watch: None)
+    monkeypatch.setattr(module.GLib, "timeout_add_seconds", lambda *a: 9)
+    monkeypatch.setattr(module.GLib, "source_remove", lambda id_: None)
+
+    nearby, changes = watching()
+    old_bus = nearby.bus = RescanBus()
+    nearby._subscription, nearby._resolving, nearby._watch, nearby._timer = 1, 2, 3, 4
+    app = (3, 0, "89bd", COMPANION, "local")
+    nearby.services.add(app)
+    nearby.companions = {app: ("10.151.253.132", 47236, "Tab", "0123456789abcdef")}
+    nearby.tablets[app] = "Tab"
+    nearby._browsers = ["/Client1/ServiceBrowser1"]
+    nearby._followed[app] = "/Client1/ServiceResolver9"
+    nearby._following["/Client1/ServiceResolver9"] = app
+    assert nearby.addresses("0123456789abcdef") == [("10.151.253.132", 47236)]
+
+    nearby.rescan()
+    freed = [call[3] for call in old_bus.calls]
+    assert freed == ["Free", "Free"]  # the browser, and the resolver
+    assert nearby.addresses("0123456789abcdef") == [] and not nearby.services and not nearby.tablets
+    assert not nearby._followed and not nearby._following and nearby._browsers == []
+    assert nearby.bus is fresh and len(fresh.subscribed) == 2  # listening again; Avahi's appearing browses anew
+    assert changes  # told: what was listed is gone
+    assert nearby.present()  # no telling until Avahi answers
+
+
+def test_a_rescan_of_a_nearby_that_does_not_run_is_nothing():
+    nearby = Nearby(on_change=lambda: 1 / 0)
+    nearby.rescan()

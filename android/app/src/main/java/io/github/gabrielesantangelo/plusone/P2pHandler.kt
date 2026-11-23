@@ -117,8 +117,8 @@ class P2pHandler(private val service: CompanionService) : Handler {
     @android.annotation.SuppressLint("MissingPermission")
     private fun find(manager: WifiP2pManager, channel: WifiP2pManager.Channel, address: String, name: String,
                      seen: MutableList<WifiP2pDevice>): WifiP2pDevice? {
-        val until = System.currentTimeMillis() + FIND
-        while (System.currentTimeMillis() < until) {
+        val until = android.os.SystemClock.elapsedRealtime() + FIND
+        while (android.os.SystemClock.elapsedRealtime() < until) {
             val peers = CompletableFuture<List<WifiP2pDevice>>()
             manager.requestPeers(channel) { peers.complete(it?.deviceList?.toList().orEmpty()) }
             val list = peers.get(WAIT, TimeUnit.MILLISECONDS)
@@ -134,8 +134,8 @@ class P2pHandler(private val service: CompanionService) : Handler {
 
     /** (whether the tablet owns it, its address in it) once the group is up, or null. */
     private fun joined(manager: WifiP2pManager, channel: WifiP2pManager.Channel): Pair<Boolean, String>? {
-        val until = System.currentTimeMillis() + GROUP
-        while (System.currentTimeMillis() < until) {
+        val until = android.os.SystemClock.elapsedRealtime() + GROUP
+        while (android.os.SystemClock.elapsedRealtime() < until) {
             val info = CompletableFuture<android.net.wifi.p2p.WifiP2pInfo?>()
             manager.requestConnectionInfo(channel) { info.complete(it) }
             val got = info.get(WAIT, TimeUnit.MILLISECONDS)

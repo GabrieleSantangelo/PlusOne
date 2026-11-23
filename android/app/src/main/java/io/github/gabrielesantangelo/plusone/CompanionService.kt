@@ -8,13 +8,17 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import io.github.gabrielesantangelo.plusone.link.ChannelLink
 import io.github.gabrielesantangelo.plusone.link.Link
 import io.github.gabrielesantangelo.plusone.link.LinkServer
 import io.github.gabrielesantangelo.plusone.link.LinkStatus
+import io.github.gabrielesantangelo.plusone.link.Debounce
 import io.github.gabrielesantangelo.plusone.link.MdnsAnnouncer
+import io.github.gabrielesantangelo.plusone.link.Rearm
+import io.github.gabrielesantangelo.plusone.link.ThawDetector
 import io.github.gabrielesantangelo.plusone.link.TcpListener
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
@@ -66,8 +70,57 @@ class CompanionService : Service(), LinkServer.Host {
 
     private fun announceCheck() {
         announce()
+        // What failed (Android refused the mDNS registration, the advertisement did not start) is asked for
+        // again here, not left until the next quarter of an hour.
+        for (announcer in announcers) if (announcer.needsRetry) announcer.refresh()
+        ble?.takeIf { it.failed }?.refresh()
+        // This tick came much later than it should: the tablet slept, or the app was frozen. The networks'
+        // callbacks may have been lost meanwhile: everything announced is looked at again.
+        if (thaw.tick()) {
+            Log.i(TAG, "the service was not running for a while: re-arming")
+            rearm()
+        }
         handler.postDelayed(::announceCheck, ANNOUNCE_CHECK)
     }
+
+    // -- re-arming ----------------------------------------------------------------------
+    /** Everything the PCs find the tablet by, again, as the world is now (a burst of calls is one run, a
+     * moment after the last): what the tablet is on, where it listens, its announcements. From the
+     * networks' changes (NetworkWatch), Bluetooth on, the app opened, a long sleep (ThawDetector), the
+     * revival alarm. */
+    fun rearm() {
+        rearming.poke()
+    }
+
+    private val rearming = Debounce(REARM_DELAY, { task, ms -> handler.postDelayed(task, ms) },
+        { task -> handler.removeCallbacks(task) }) {
+        Rearm(listOf(
+            // The sessions' paths looked at now: a dead one (the network before) is found in a moment, not
+            // after the core's own timeouts, and the PC is reached for again.
+            "kick" to { link?.kick() },
+            // Not listening yet (it failed at the start: nothing could be reached): again.
+            "listen" to { link?.let { listenLink(it) } },
+            // The addresses on the networks it is on, read, and told to the PCs with a session.
+            "addresses" to { networks?.refresh(force = true) },
+            "mdns" to { for (announcer in announcers) announcer.refresh() },
+            // The advertisement from scratch, for the PCs that have a session by the core's own word.
+            "ble" to { ble?.restart(sessionsNow()) },
+        )).run()
+    }
+
+    private val thaw = ThawDetector(ANNOUNCE_CHECK, SystemClock::elapsedRealtime)
+
+    /** Bluetooth turned on: its advertisements are gone with it, and start again. */
+    private val bluetoothChanged = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.getIntExtra(android.bluetooth.BluetoothAdapter.EXTRA_STATE, -1) == android.bluetooth.BluetoothAdapter.STATE_ON) rearm()
+        }
+    }
+
+    /** The PCs with a session now (fingerprints), by the core: null if it cannot say. */
+    private fun sessionsNow(): Set<String>? = try {
+        link?.devices()?.filter { !it.isNull("path") }?.map { it.getString("id") }?.toSet()
+    } catch (e: Exception) { null }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -82,6 +135,7 @@ class CompanionService : Service(), LinkServer.Host {
             // Restarted from the background (START_STICKY) where Android does
             // not allow it: the next time the app opens starts it again.
             Log.w(TAG, "foreground service not allowed now: $e")
+            Revival.schedule(this, Revival.SOON)  // not only "the next time the app opens"
             stopSelf()
             return
         }
@@ -104,6 +158,8 @@ class CompanionService : Service(), LinkServer.Host {
                 io.github.gabrielesantangelo.plusone.link.PairingPortAnnouncer { pairingPort = it; ble?.refresh() }))
             .also { it.start() }
         startLink(sign, update)
+        registerReceiver(bluetoothChanged, android.content.IntentFilter(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED))
+        Revival.schedule(this)
         handler.postDelayed(::idleCheck, IDLE_CHECK)
         handler.postDelayed(::announceCheck, ANNOUNCE_CHECK)
     }
@@ -144,29 +200,49 @@ class CompanionService : Service(), LinkServer.Host {
         bluetooth = BtListener(this, core).also { it.start() }
         Thread({
             try {
-                // The same port each time, if free: where the PC reached it
-                // last still holds (no mDNS needed, as on eduroam).
-                val port = try { core.listen(LINK_PORT) } catch (e: java.io.IOException) { core.listen() }
-                val id = io.github.gabrielesantangelo.plusone.link.Identity.fingerprint(
-                    io.github.gabrielesantangelo.plusone.link.Identity.certificate.encoded)
-                linkAnnouncer = MdnsAnnouncer(this, io.github.gabrielesantangelo.plusone.link.LinkCore.SERVICE_TYPE,
-                    pairing = Pairing::windowOpen)
-                    .also { announcers += it; it.announce("tcp", port, id, deviceName(this), appVersion()) }
-                Log.i(TAG, "link: listening on $port")
                 // Where the PCs may dial it, told over any session (a cable's too) and, for
                 // those with no session, advertised over Bluetooth LE.
+                val id = io.github.gabrielesantangelo.plusone.link.Identity.fingerprint(
+                    io.github.gabrielesantangelo.plusone.link.Identity.certificate.encoded)
                 val announcer = io.github.gabrielesantangelo.plusone.link.BleAnnouncer(this, id,
                     paired = { io.github.gabrielesantangelo.plusone.link.Paired.all(this).keys },
                     pairing = Pairing::windowOpen, name = { deviceName(this) }, pairingPort = { pairingPort })
                 ble = announcer
-                announcer.connected(core.devices().filter { !it.isNull("path") }.map { it.getString("id") }.toSet())
-                announcer.listening(port)
-                networks = io.github.gabrielesantangelo.plusone.link.NetworkWatch(this, core) { announcer.addresses(it) }
-                    .also { it.start() }
+                announcer.connected(sessionsNow().orEmpty())
+                // The networks watched whether it listens or not (not yet: rearm() tries again).
+                networks = io.github.gabrielesantangelo.plusone.link.NetworkWatch(this, core, { announcer.addresses(it) },
+                    onChange = ::rearm).also { it.start() }
+                listenLink(core)
             } catch (e: Exception) {
-                Log.w(TAG, "link: cannot listen: $e")
+                Log.w(TAG, "link: cannot start: $e")
+                handler.post { rearm() }
             }
         }, "link-start").start()
+    }
+
+    /** The core's port, once it listens (0 until then). */
+    @Volatile private var linkPort = 0
+
+    /** The core listening and announced, once: at the start, and again from rearm() if that failed (a
+     * port taken by the process before, say, or an exception: nothing was announced, nothing reachable). */
+    @Synchronized
+    private fun listenLink(core: io.github.gabrielesantangelo.plusone.link.LinkCore) {
+        if (linkPort != 0 || link !== core) return
+        try {
+            // The same port each time, if free: where the PC reached it
+            // last still holds (no mDNS needed, as on eduroam).
+            val port = try { core.listen(LINK_PORT) } catch (e: java.io.IOException) { core.listen() }
+            val id = io.github.gabrielesantangelo.plusone.link.Identity.fingerprint(
+                io.github.gabrielesantangelo.plusone.link.Identity.certificate.encoded)
+            val announcer = linkAnnouncer ?: MdnsAnnouncer(this, io.github.gabrielesantangelo.plusone.link.LinkCore.SERVICE_TYPE,
+                pairing = Pairing::windowOpen).also { linkAnnouncer = it; announcers += it }
+            announcer.announce("tcp", port, id, deviceName(this), appVersion())
+            linkPort = port
+            ble?.listening(port)
+            Log.i(TAG, "link: listening on $port")
+        } catch (e: Exception) {
+            Log.w(TAG, "link: cannot listen: $e")
+        }
     }
 
     /** The accessory, opened once, to the link's core: it owns it until the
@@ -191,13 +267,29 @@ class CompanionService : Service(), LinkServer.Host {
         }, "link-cable").start()
     }
 
+    private var commands = 0
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        lastUse = System.currentTimeMillis()  // the app was opened, or a job came
+        lastUse = SystemClock.elapsedRealtime()  // the app was opened, or a job came
+        // Started again while it ran (the app opened, the revival alarm, a job): the tablet may be somewhere
+        // else than when it last announced itself.
+        if (commands++ > 0) rearm()
         return if (Options.alwaysReady(this)) START_STICKY else START_NOT_STICKY
+    }
+
+    /** Swiped away from Recents: on some devices that ends the process, whose service Android may not bring
+     * back by itself. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Revival.schedule(this, Revival.SOON)
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         instance = null
+        rearming.stop()
+        runCatching { unregisterReceiver(bluetoothChanged) }
+        // Not left held for a process that goes on (not always ready, stopped when idle).
+        runCatching { wifiLock.release() }
         Jobs.unlisten(queueChanged)
         handler.removeCallbacksAndMessages(null)
         server?.stop()
@@ -227,7 +319,7 @@ class CompanionService : Service(), LinkServer.Host {
 
     override fun connected(delta: Int) {
         busy.addAndGet(delta)
-        lastUse = System.currentTimeMillis()
+        lastUse = SystemClock.elapsedRealtime()
     }
 
     /** The user forgot this PC: what it has open ends now. */
@@ -237,7 +329,7 @@ class CompanionService : Service(), LinkServer.Host {
 
     // Not always ready: stop once nothing has happened for a while.
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
-    @Volatile private var lastUse = System.currentTimeMillis()
+    @Volatile private var lastUse = SystemClock.elapsedRealtime()
     private val busy = AtomicInteger()  // PCs connected
 
     private fun idleCheck() {
@@ -246,7 +338,7 @@ class CompanionService : Service(), LinkServer.Host {
         // A PC using the link's core (a channel open) is as busy as a link of before.
         val linkInUse = try { link?.devices()?.any { it.optInt("channels") > 0 } == true } catch (e: Exception) { false }
         if (!Options.alwaysReady(this) && busy.get() == 0 && !linkInUse && Jobs.ids.isEmpty() &&
-            System.currentTimeMillis() - lastUse > IDLE_STOP) {
+            SystemClock.elapsedRealtime() - lastUse > IDLE_STOP) {
             stopSelf()
             return
         }
@@ -394,6 +486,7 @@ class CompanionService : Service(), LinkServer.Host {
         const val TAG = io.github.gabrielesantangelo.plusone.link.TAG
         const val ELEVATE_WAIT = 5_000L        // ms for CaptureActivity to bring the app in front
         const val IDLE_CHECK = 60_000L         // ms
+        const val REARM_DELAY = 2_000L         // ms after the last change of the networks (or the like) before announcing again
         const val ANNOUNCE_CHECK = 15_000L     // ms: a pairing window shut by its time is said this soon
         const val IDLE_STOP = 10 * 60_000L     // ms without a PC when not always ready
 

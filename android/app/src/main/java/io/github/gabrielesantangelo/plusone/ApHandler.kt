@@ -56,6 +56,15 @@ class ApHandler(private val service: CompanionService) : Handler {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) { joined.complete(network) }
             override fun onUnavailable() { joined.complete(null) }
+            // The PC's access point went (the PC asleep, the tablet carried away): the session ends now, and
+            // the process is no longer bound to a network that is dead, instead of when the link's own
+            // silence says so (a minute, with a channel open).
+            override fun onLost(network: Network) {
+                if (joined.isDone) {
+                    Log.i(CompanionService.TAG, "ap: the PC's network is gone")
+                    link.close()
+                }
+            }
         }
         try {
             connectivity.requestNetwork(wanted, callback, JOIN.toInt())

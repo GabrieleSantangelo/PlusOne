@@ -24,6 +24,12 @@ ACK_EVERY = 4.0    # seconds between two pings
 ACK_WAIT = 4.0     # seconds to wait for each pong
 ACK_MISSES = 2     # unanswered pings in a row, and the tablet is gone
 RETRY = 3.0        # seconds between attempts to reach the tablet while it is not there
+# A tablet away for long (days, on another network) is tried ever more seldom: after RETRY_FAST failed attempts in
+# a row the wait doubles each time, to RETRY_MOST seconds. Back to RETRY on any answer, and on nudge() (the PC
+# woke, its network changed, the tablet was seen): nothing hammers the radio, and nothing waits long for a tablet
+# that came back.
+RETRY_FAST = 5
+RETRY_MOST = 30.0
 # The features whose control channel is asked for the probe, in this order: "camera" is on every
 # tablet with this app; the others only if an app of before did not serve it.
 FEATURES = ("camera", "microphone", "speakers")
@@ -105,11 +111,13 @@ class Presence:
     theirs, and the numbers."""
 
     def __init__(self, where, on_change, connect=None, clock=time.monotonic, every=None, wait=None, misses=None,
-                 retry=None):
+                 retry=None, retry_most=None):
         self.where, self.on_change = where, on_change
         self.connect = connect or Connector()
         self.clock = clock
-        self._numbers = (every, wait, misses, retry)
+        # (a retry given, as the tests do, is the wait always, unless retry_most says otherwise)
+        self._numbers = (every, wait, misses, retry, retry_most if retry_most is not None
+                         else (RETRY_MOST if retry is None else retry))
         self.present = False
         self._told = False  # what on_change was last told
         self._wanted = False
@@ -146,6 +154,19 @@ class Presence:
                                             daemon=True)
             self._thread.start()
 
+    def nudge(self):
+        """The PC woke from suspend, its network changed, or the tablet was seen (resume.py, discovery): the
+        probe's channel is of the network before, the wait for the next attempt is over: the tablet is asked
+        now, and the waits begin again from RETRY. What is known stays (present) until the attempt says."""
+        with self._cv:
+            if not self._wanted:
+                return
+            log("presence: asked again now")
+            self._wake()
+            self._thread = threading.Thread(target=self._run, args=(self._epoch,), name="plusone-presence",
+                                            daemon=True)
+            self._thread.start()
+
     def stop(self):
         self.want(False)
 
@@ -169,13 +190,19 @@ class Presence:
         reset = getattr(self.connect, "reset", None)
         if reset:
             reset()
+        failures = 0
         while True:
             with self._cv:
                 if not self._current(epoch):
                     return
-            self._session(epoch)
-            if not self._sleep(self._number(3, RETRY), epoch):
+            failures = 0 if self._session(epoch) else failures + 1
+            if not self._sleep(self.retry_after(failures), epoch):
                 return
+
+    def retry_after(self, failures):
+        """Seconds to wait after this many attempts in a row that did not reach the tablet."""
+        base, most = self._number(3, RETRY), self._number(4, RETRY_MOST)
+        return min(most, base * 2 ** max(0, failures - RETRY_FAST))
 
     def _sleep(self, seconds, epoch):
         """Waits seconds: True if they passed, False if want() or retarget() came meanwhile."""
@@ -189,7 +216,7 @@ class Presence:
         return False
 
     def _session(self, epoch):
-        """One probe channel, until it ends."""
+        """One probe channel, until it ends: whether the tablet answered it at all."""
         try:
             where = self.where()
             probe = self.connect(where) if where else None
@@ -198,14 +225,14 @@ class Presence:
             probe = None
         if probe is None:
             self._set(False, epoch)
-            return
+            return False
         with self._cv:
             if not self._current(epoch):
                 probe.close()
-                return
+                return False
             self._probe = probe
         every, wait, misses = self._number(0, ACK_EVERY), self._number(1, ACK_WAIT), self._number(2, ACK_MISSES)
-        missed = 0
+        missed, heard = 0, False
         try:
             while True:
                 sent = self.clock()
@@ -215,20 +242,20 @@ class Presence:
                     if self._current_now(epoch):
                         log("presence: the tablet's channel broke:", repr(e))
                         self._set(False, epoch)
-                    return
+                    return heard
                 if not self._current_now(epoch):
-                    return
+                    return heard
                 if answered:
-                    missed = 0
+                    missed, heard = 0, True
                     self._set(True, epoch)
                 else:
                     missed += 1
                     if missed >= misses:
                         log(f"presence: the tablet answered no ack in {missed * every:.0f} s")
                         self._set(False, epoch)
-                        return
+                        return heard
                 if not self._sleep(sent + every - self.clock(), epoch):
-                    return
+                    return heard
         finally:
             with self._cv:
                 if self._probe is probe:

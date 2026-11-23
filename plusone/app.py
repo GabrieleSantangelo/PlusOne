@@ -28,6 +28,7 @@ from gi.repository import Adw, Gio, GLib, Gst  # noqa: E402
 from . import __version__, add_log_handler, i18n, log, once, wifi, write_private  # noqa: E402
 from .engine import Controller, Settings, State  # noqa: E402
 from .i18n import _  # noqa: E402
+from .resume import LONG_SLEEP, Resume, drop_sessions  # noqa: E402
 from .signing import Signing  # noqa: E402
 from .devices import SPEAKERS_NAME, BluetoothAudio, Devices, make_default_sink  # noqa: E402
 from .link import BleNearby, Discovery, Nearby, Tablets  # noqa: E402
@@ -248,6 +249,8 @@ class PlusOneApp(Adw.Application):
         # What the tablet is connected by (the link's events): in the status.
         self.paths = Paths(self._path_changed, on_link=self._link_up)
         self.controller = Controller(self.settings, self._on_state, self.tablets)
+        # The PC woke from suspend, or its network changed: all that looks for the tablet looks now, once.
+        self.resume = Resume(self._woke)
         self.listeners = []      # windows following the state
         self.log_listeners = []  # windows showing the log
         self.log_lines = collections.deque(maxlen=400)
@@ -289,6 +292,7 @@ class PlusOneApp(Adw.Application):
         # Which tablets have the app, and where: for pairing, the desktop,
         # signing and the devices. Avahi listens anyway.
         self.discovery.start()
+        self.resume.start()
         # Turned off by a Plus One that did not live to turn it back. Here,
         # not as Devices are made: a second Plus One of a moment (Sign with
         # Plus One) makes them too, and turned it on under the speakers.
@@ -339,6 +343,7 @@ class PlusOneApp(Adw.Application):
         GLib.idle_add(once(lambda: any(isinstance(w, SignWindow) for w in self.get_windows()) or self.quit()))
 
     def do_shutdown(self):
+        self.resume.stop()
         self.devices.shutdown()  # the microphone's source goes with Plus One
         Adw.Application.do_shutdown(self)
 
@@ -648,8 +653,31 @@ class PlusOneApp(Adw.Application):
         return self.settings.sign_on_tablet and self.tablets.active() is not None and (
             self.controller.state in (State.CONNECTING, State.STREAMING) or self.discovery.present())
 
+    def _woke(self, reasons, slept):
+        """resume.py: the PC woke from suspend (slept: for how many seconds) and/or its network changed. What
+        discovery listed is asked again at once; what the link's sessions were (after a long sleep, of the
+        network before) is let go of, and then the probe of the tablet and the desktop's search begin anew."""
+        why = "the PC woke" if "resume" in reasons else "the network changed"
+        self.discovery.rescan()
+
+        def rearm():
+            self.devices.nudge()
+            self.controller.nudge(why)
+
+        if "resume" in reasons and slept >= LONG_SLEEP and plusone_link is not None:
+            def drop():
+                drop_sessions()
+                GLib.idle_add(once(rearm))
+            threading.Thread(target=drop, name="plusone-resume", daemon=True).start()
+        else:
+            rearm()
+
     def _on_nearby(self):
         self.devices.apply()  # the speakers come and go with the tablet
+        active = self.tablets.active()
+        if active is not None and self.tablets.addresses(active):
+            self.controller.sighted()  # a tablet looked for is on the network: now, not at its turn
+            self.devices.sighted()
         self._emit_properties()
         for listener in list(self.listeners):
             listener()

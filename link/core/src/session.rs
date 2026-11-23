@@ -61,8 +61,16 @@ pub const PATH_SUSPECT: Duration = Duration::from_millis(1500);
 /// Nothing from the other side on a path this long (its stream and its
 /// datagrams alike): the path is lost.
 pub const PATH_SILENCE: Duration = Duration::from_secs(5);
+/// After a resume from sleep or a kick (Session::kick), a path not heard
+/// within this long is lost: its peer pings each PING_EVERY, so one that
+/// lives is heard in time, and a stale one (the network changed while the
+/// machine slept) is found dead in about a second, not after PATH_SILENCE.
+pub const PROBE_GRACE: Duration = Duration::from_millis(1500);
 /// No path this long: the session is over.
 pub const RESUME_WAIT: Duration = Duration::from_secs(15);
+/// Why a session says it is over for want of a path (Event::Gone's reason
+/// starts so): a path lost for good, not a session closed on purpose.
+pub const NO_PATH: &str = "no path for";
 /// The same with a channel open (the desktop, the speakers...): time for
 /// both devices to be moved to another network by hand.
 pub const RESUME_WAIT_IN_USE: Duration = Duration::from_secs(60);
@@ -935,6 +943,9 @@ struct Live {
     blocked: bool,
     took: bool,
     leaving: Option<(Arc<Path>, Instant)>,
+    /// Tried at once (probe()): until when something must be heard on it,
+    /// and what it had last heard (path.heard_us then).
+    probing: Option<(Instant, u64)>,
 }
 
 /// What the session's thread keeps of its paths: those it drives, the
@@ -1080,6 +1091,31 @@ pub struct Session {
     dropped: AtomicU64,
     /// Realtime its QUIC paths dropped, said once a second at most.
     drops: Mutex<crate::quic::Drops>,
+    /// The machine slept since the thread last looked (clock.rs).
+    resume: crate::clock::Resume,
+    /// Every path to be probed at the thread's next round (kick()).
+    kicked: AtomicBool,
+}
+
+/// The session's thread's end: if it is a panic, the session is over.
+struct Over(Arc<Session>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let session = self.0.clone();
+        let reason = "the session's thread failed";
+        // end() takes locks the panic may have poisoned: whatever it
+        // could not do, the node is told all the same.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.end(reason)));
+        session.closed.store(true, Ordering::SeqCst);
+        session.wake.wake();
+        if let Some(node) = session.node.upgrade() {
+            node.gone(&session, reason);
+        }
+    }
 }
 
 /// What a connection's TLS handshake and hellos left: a new session
@@ -1368,13 +1404,22 @@ impl Session {
             opener: Mutex::new(std::mem::replace(&mut established.opener, Opener::new(&[0; 32], 0))),
             dropped: AtomicU64::new(0),
             drops: Mutex::default(),
+            resume: crate::clock::Resume::new(),
+            kicked: AtomicBool::new(false),
         });
         // Its first path ready before anyone sees the session.
         let path = prepare(&mut established, session.next_path.fetch_add(1, Ordering::Relaxed))?;
         *session.path.lock().unwrap() = Some(path.clone());
         *session.live.lock().unwrap() = vec![path.clone()];
         let me = session.clone();
-        std::thread::Builder::new().name("link-session".into()).spawn(move || me.run(established, path))?;
+        std::thread::Builder::new().name("link-session".into()).spawn(move || {
+            // However the thread ends, the session does with it: one that
+            // panicked (a lock poisoned by another thread's panic, say)
+            // left a session no one ended, in the node's for ever, open
+            // for channels that waited for a path no thread drove.
+            let _over = Over(me.clone());
+            me.run(established, path)
+        })?;
         Ok(session)
     }
 
@@ -2044,7 +2089,7 @@ impl Session {
         let now = Instant::now();
         let prior = Some(path.budget.load(Ordering::Relaxed)).filter(|prior| *prior != 0);
         Ok(Live { path, conn, stream, decoder, drain: Drain::new(now, prior), next_ping: now, next_udp_ping: now,
-                  suspect_since: None, steady_since: now, taken_at: now, blocked: false, took: false, leaving: None })
+                  suspect_since: None, steady_since: now, taken_at: now, blocked: false, took: false, leaving: None, probing: None })
     }
 
     /// The frames that came with paths.lives[index]'s hello, taken (as the
@@ -2384,7 +2429,7 @@ impl Session {
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                self.end(&format!("no path for {} s", wait.as_secs()));
+                self.end(&format!("{NO_PATH} {} s", wait.as_secs()));
                 return false;
             }
             // Woken by a path coming (adopt) or the session's end.
@@ -2471,6 +2516,14 @@ impl Session {
         let Paths { lives, held, .. } = paths;
         let mut lost = Vec::new();
         let mut paced = None;
+        // Slept, or told to (kick): no path is taken to live until it is heard again.
+        let slept = self.resume.slept();
+        if slept.is_some() || self.kicked.swap(false, Ordering::SeqCst) {
+            self.probe(lives, slept, plain, &mut lost);
+            if !lost.is_empty() {
+                return lost;
+            }
+        }
         // The session's own messages on a carrier on QUIC that takes them on
         // a stream of their own: numbered now, whatever waits on the stream
         // (into TLS's buffer after what is numbered already), and a copy at
@@ -2587,7 +2640,18 @@ impl Session {
         }
         let now = Instant::now();
         for (index, live) in lives.iter_mut().enumerate() {
-            let silent = live.path.silent();
+            let mut silent = live.path.silent();
+            if let Some((until, mark)) = live.probing {
+                if live.path.heard_us.load(Ordering::Relaxed) != mark {
+                    live.probing = None;  // heard since: it lives
+                } else if now >= until {
+                    lost.push((index, Lost::Failed(format!("nothing heard in {:.1} s since it was tried",
+                                                           PROBE_GRACE.as_secs_f64()))));
+                    continue;
+                } else {
+                    silent = silent.max(PATH_SUSPECT.as_micros() as u64);  // suspect till heard
+                }
+            }
             if silent > PATH_SILENCE.as_micros() as u64 {
                 lost.push((index, Lost::Failed(format!("nothing heard for {:.1} s", silent as f64 / 1e6))));
                 continue;
@@ -2687,6 +2751,9 @@ impl Session {
                 // When it is suspect, if nothing comes before: no timer of its own.
                 deadline = deadline.min(now + PATH_SUSPECT.saturating_sub(Duration::from_micros(live.path.silent())));
             }
+            if let Some((until, _)) = live.probing {
+                deadline = deadline.min(until);  // when a path tried is lost, if nothing is heard
+            }
         }
         if let Some(until) = until {
             deadline = deadline.min(until);  // the caller's: a reserve ready, one let go of at the latest
@@ -2724,6 +2791,48 @@ impl Session {
             }
         }
         lost
+    }
+
+    /// Every path taken for unheard: what came meanwhile (a stream's, over
+    /// the sleep) is taken first, then each is suspect at once and lost
+    /// PROBE_GRACE after unless something is heard on it (its peer pings
+    /// each PING_EVERY, which a path that lives answers in time), and
+    /// pinged now.
+    fn probe(self: &Arc<Self>, lives: &mut [Live], slept: Option<Duration>, plain: &mut [u8],
+             lost: &mut Vec<(usize, Lost)>) {
+        match slept {
+            Some(slept) => log!("{}: the machine slept {:.0} s: its paths are tried at once", self.label(), slept.as_secs_f64()),
+            None => log!("{}: its paths are tried at once", self.label()),
+        }
+        let now = Instant::now();
+        for (index, live) in lives.iter_mut().enumerate() {
+            match self.take_in(live, plain) {
+                Ok(In::Open) => {}
+                Ok(In::Ended) => {
+                    lost.push((index, Lost::Failed("the other side closed".into())));
+                    continue;
+                }
+                Ok(In::Notified) => {
+                    lost.push((index, Lost::Notified));
+                    continue;
+                }
+                Err(e) => {
+                    lost.push((index, Lost::Failed(e)));
+                    continue;
+                }
+            }
+            live.probing = Some((now + PROBE_GRACE, live.path.heard_us.load(Ordering::Relaxed)));
+            live.next_ping = now;
+            live.next_udp_ping = now;
+        }
+    }
+
+    /// Every path of the session to be tried at once (the machine slept, or
+    /// the network changed under it): one not heard within PROBE_GRACE is
+    /// lost, and the session waits for another as for any path lost.
+    pub fn kick(&self) {
+        self.kicked.store(true, Ordering::SeqCst);
+        self.wake.wake();
     }
 
     /// What came on a path's stream, until it would block: every whole
@@ -4127,5 +4236,138 @@ mod tests {
         assert!(drops.iter().all(|(from, _)| *from < slow + Duration::from_secs(1)), "dropped with the tablet fast: {drops:?}");
         let again = budgets.iter().find(|(t, budget)| *t > slow && *budget == prior).map(|(t, _)| *t);
         assert!(again.is_some_and(|t| t < slow + PROBE_MOST + Duration::from_secs(12)), "the prior again at {again:?}");
+    }
+
+    #[test]
+    fn a_session_whose_thread_panics_is_over_not_a_zombie() {
+        // The session's thread died of a panic (a lock another thread's panic
+        // poisoned, here the acknowledgements'): no one ended the session,
+        // and it stayed in the node's for ever, taken for a session waiting
+        // for a path by plus-one-link's `open` (which never reached the
+        // tablet again until it was restarted).
+        let _one = one_at_a_time();
+        let devices = devices();
+        let told = told_ends(&devices.pc);
+        let (session, _fake) = devices.by_cable(false, None);
+        let poisoning = session.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoning.reliable.lock().unwrap();
+            panic!("a thread of the core's fails holding a lock");
+        }).join();
+        session.wake.wake();
+        until("the session over", Duration::from_secs(3), || session.is_closed());
+        until("the session out of the node's", Duration::from_secs(3), || devices.pc.session(&session.peer).is_none());
+        let mut said = Vec::new();
+        while let Ok(end) = told.recv_timeout(Duration::from_millis(500)) {
+            said.push(end);
+        }
+        assert!(said.iter().any(|end| end == "the session's thread failed"), "told: {said:?}");
+        devices.pc.close();
+    }
+
+    /// A PC's session by cable with a tablet that said one ping and nothing
+    /// since, its paths' news as told_paths gives it; `wake` is what tells the
+    /// PC its path may be stale (a sleep, a kick) when called.
+    fn probed_dead_path(wake: impl FnOnce(&Session)) -> (Duration, Duration) {
+        let _one = one_at_a_time();
+        let devices = devices();
+        let told = told_paths(&devices.pc);
+        let (session, mut fake) = devices.by_cable(false, None);
+        assert_eq!(next_told(&told).1, Some((1, PathState::Active)));
+        fake.send(frame::PING, 0, &0u64.to_be_bytes());
+        std::thread::sleep(Duration::from_millis(150));
+        let at = Instant::now();
+        wake(&session);
+        let (suspect, state, _) = next_told(&told);
+        assert_eq!(state, Some((1, PathState::Suspect)), "a path nothing is heard on after the sleep");
+        let (lost, state, _) = next_told(&told);
+        assert_eq!(state, Some((1, PathState::Failed)));
+        devices.pc.close();
+        (suspect.duration_since(at), lost.duration_since(at))
+    }
+
+    #[test]
+    fn a_machine_that_slept_finds_a_dead_path_in_a_moment_not_after_five_seconds() {
+        // Its timers stood still while it slept: the path, heard a moment
+        // before, looked alive for PATH_SILENCE more.
+        let (suspect, lost) = probed_dead_path(|session| {
+            session.resume.pretend(Duration::from_secs(3 * 24 * 3600));
+            session.wake.wake();
+        });
+        assert!(suspect < Duration::from_millis(500), "suspect after {suspect:?}");
+        assert!(lost >= PROBE_GRACE - Duration::from_millis(300) && lost < PROBE_GRACE + Duration::from_millis(1200),
+                "lost after {lost:?}");
+    }
+
+    #[test]
+    fn a_kick_finds_a_dead_path_in_a_moment_too() {
+        let (suspect, lost) = probed_dead_path(|session| session.kick());
+        assert!(suspect < Duration::from_millis(500), "suspect after {suspect:?}");
+        assert!(lost >= PROBE_GRACE - Duration::from_millis(300) && lost < PROBE_GRACE + Duration::from_millis(1200),
+                "lost after {lost:?}");
+    }
+
+    #[test]
+    fn a_path_that_lives_survives_a_sleep_and_a_kick() {
+        // Its tablet pings each 200 ms: heard again within the grace, no path lost.
+        let _one = one_at_a_time();
+        let devices = devices();
+        let told = told_paths(&devices.pc);
+        let (session, mut fake) = devices.by_cable(false, None);
+        assert_eq!(next_told(&told).1, Some((1, PathState::Active)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pinging = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) && fake.try_send(frame::PING, 0, &0u64.to_be_bytes()).is_ok() {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                fake
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        session.resume.pretend(Duration::from_secs(3600));
+        session.wake.wake();
+        std::thread::sleep(Duration::from_millis(600));
+        session.kick();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(4) {
+            if let Ok((_, Some(path))) = told.recv_timeout(Duration::from_millis(100)) {
+                assert_ne!(path.state, PathState::Failed, "a path that lives, lost");
+            }
+        }
+        assert_eq!(session.paths().iter().map(|path| path.state).collect::<Vec<_>>(), [PathState::Active]);
+        stop.store(true, Ordering::SeqCst);
+        pinging.join().unwrap();
+        devices.pc.close();
+    }
+
+    #[test]
+    fn addresses_told_again_on_demand_though_they_did_not_change() {
+        let _one = one_at_a_time();
+        let devices = devices();
+        let (_session, mut fake) = devices.by_cable(false, None);
+        devices.pc.listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        fake.stream.set_timeouts(Some(Duration::from_millis(400))).unwrap();
+        let mut nets = |fake: &mut Fake| {
+            let mut count = 0;
+            loop {
+                match read_frame(&mut fake.conn, &mut fake.stream, &mut fake.decoder) {
+                    Ok(Some((frame::SESSION, _, body))) if body.len() > 8 => {
+                        let message: Value = serde_json::from_slice(&body[8..]).unwrap();
+                        count += (message["t"] == "net") as usize;
+                    }
+                    Ok(_) => {}
+                    Err(_) => return count,
+                }
+            }
+        };
+        devices.pc.set_addresses(vec!["127.0.0.1".parse().unwrap()]);
+        assert_eq!(nets(&mut fake), 1);
+        devices.pc.set_addresses(vec!["127.0.0.1".parse().unwrap()]);
+        assert_eq!(nets(&mut fake), 0, "told again with nothing changed");
+        devices.pc.resend_addresses();
+        assert_eq!(nets(&mut fake), 1, "not told again on demand");
+        devices.pc.close();
     }
 }

@@ -1871,6 +1871,16 @@ class Devices:
         for device in (self.camera, self.microphone, self.speakers):
             device.presence_changed(present)
 
+    def nudge(self):
+        """The PC woke, or its network changed (resume.py): the tablet is asked at once, not at the probe's turn."""
+        if self.presence is not None:
+            self.presence.nudge()
+
+    def sighted(self):
+        """The tablet's app is on the network: one that did not answer is asked now."""
+        if self.presence is not None and not self.presence.present:
+            self.presence.nudge()
+
     def apply(self):
         settings = self.app.settings
         active = self.app.tablets.active()

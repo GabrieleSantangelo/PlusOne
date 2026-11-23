@@ -53,6 +53,17 @@ pub fn to_dial(known: &[SocketAddr], networks: &[Network]) -> Vec<SocketAddr> {
         .take(TRIED).copied().collect()
 }
 
+/// What is left of known when the networks this PC is not on are
+/// forgotten (rediscover): only the addresses on one of networks (loopback
+/// is on every one). Nothing is forgotten while the networks cannot be told
+/// (none up yet: a Wi-Fi still coming).
+pub fn on_networks(known: &[SocketAddr], networks: &[Network]) -> Vec<SocketAddr> {
+    if networks.is_empty() {
+        return known.to_vec();
+    }
+    known.iter().filter(|a| a.ip().is_loopback() || plusone_link::sys::in_networks(a.ip(), networks)).copied().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +131,13 @@ mod tests {
         assert!(to_dial(&known[..1], &home).is_empty());
         assert_eq!(to_dial(&known[..1], &[]), vec![known[0]], "no telling: tried");
         assert_eq!(to_dial(&[at("127.0.0.1:47101")], &home), vec![at("127.0.0.1:47101")], "loopback is on every network");
+    }
+
+    #[test]
+    fn the_addresses_of_networks_we_are_not_on_are_forgotten_on_rediscovery() {
+        let home = [net("192.168.1.155", "255.255.255.0")];
+        let known = [at("10.151.253.132:47101"), at("192.168.1.112:47101"), at("127.0.0.1:47101")];
+        assert_eq!(on_networks(&known, &home), vec![at("192.168.1.112:47101"), at("127.0.0.1:47101")]);
+        assert_eq!(on_networks(&known, &[]), known.to_vec(), "no network up yet: nothing forgotten");
     }
 }
