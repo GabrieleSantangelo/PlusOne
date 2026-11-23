@@ -179,6 +179,16 @@
     <string name="restart_service_text">If the PC does not find the tablet: Plus One\'s service starts again</string>
     <string name="restart">Restart</string>
     <string name="restarting_service">Restarting the service…</string>
+    <string name="heading_pc_screen">The PC\'s screen</string>
+    <string name="show_pc_screen">Show the PC\'s screen</string>
+    <string name="show_pc_screen_text">Look here at what is still on the PC. Only to look at: nothing touched here reaches it</string>
+    <string name="show_pc_screen_button">Show</string>
+    <string name="mirror_not_connected">Not connected to a PC now</string>
+    <string name="mirror_not_allowed">The PC does not allow it: turn on \"Let the tablet show this screen\" in Plus One on the PC</string>
+    <string name="mirror_busy">The PC is already using this tablet as a screen</string>
+    <string name="mirror_other">This tablet is not the one in use on the PC</string>
+    <string name="mirror_unavailable">The PC has no screen to show now</string>
+    <string name="mirror_no_answer">The PC did not answer</string>
     <string name="via">via %1$s</string>
     <string name="switch_lost">The %1$s connection was lost: your desktop comes back as soon as there is another way</string>
     <string name="switch_waiting">Looking for another way to your PC…</string>

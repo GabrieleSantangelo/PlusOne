@@ -135,6 +135,13 @@ class MainActivity : AppCompatActivity() {
         // Not limited by Android's battery saving (Doze, One UI's deep sleep): else the service is frozen or killed
         // after days idle, and a tablet carried to another network is not found again until the app is opened.
         val unrestricted = getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+        // The PC's screen here, to look at: for a tablet carried away from it (the PC says yes only if allowed there).
+        if (Paired.all(this).isNotEmpty()) {
+            section(R.string.heading_pc_screen, listOf(
+                Row(row(R.drawable.ic_sync, getString(R.string.show_pc_screen), getString(R.string.show_pc_screen_text),
+                    button(getString(R.string.show_pc_screen_button), Look.TONAL) { showPcScreen() })) { showPcScreen() },
+            ))
+        }
         section(R.string.heading_ready, listOf(
             // By hand, when the PC is not found by itself (not for a tablet with no PC paired).
             Row(row(R.drawable.ic_sync, getString(R.string.search_now), getString(R.string.search_now_text),
@@ -227,6 +234,30 @@ class MainActivity : AppCompatActivity() {
                 }
                 refresh()
             }))
+    }
+
+    /** Asks the PC to show its screen here (MirrorAsk): on its own thread, the answer said. */
+    private fun showPcScreen() {
+        val pc = io.github.gabrielesantangelo.plusone.link.LinkStatus.current()
+        val core = CompanionService.instance?.link
+        if (pc == null || core == null) {
+            android.widget.Toast.makeText(this, R.string.mirror_not_connected, android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        Thread({
+            val result = MirrorAsk.ask(core, pc.id)
+            runOnUiThread {
+                val said = when (result) {
+                    MirrorAsk.Result.SHOWN -> null
+                    MirrorAsk.Result.NOT_ALLOWED -> R.string.mirror_not_allowed
+                    MirrorAsk.Result.BUSY -> R.string.mirror_busy
+                    MirrorAsk.Result.OTHER -> R.string.mirror_other
+                    MirrorAsk.Result.UNAVAILABLE -> R.string.mirror_unavailable
+                    MirrorAsk.Result.NO_ANSWER, MirrorAsk.Result.NOT_CONNECTED -> R.string.mirror_no_answer
+                }
+                if (said != null) android.widget.Toast.makeText(this, said, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }, "plusone-mirror-ask").start()
     }
 
     /** The service stops and starts again (a PC in a session of it is let go: it asks again), the screen after. */

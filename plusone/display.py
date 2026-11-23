@@ -29,6 +29,92 @@ def virtual_monitor_edid():
     return newest[1], newest[2], newest[3]
 
 
+def real_monitor():
+    """(connector, (width, height)) of the PC's main screen as it is now (the primary monitor that is not a
+    virtual one: the tablet's own, if it is the primary, is no use to look at it), or None."""
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    _serial, monitors, logical, _props = bus.call_sync(
+        "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig",
+        "GetCurrentState", None, None, Gio.DBusCallFlags.NONE, -1, None).unpack()
+    sizes = {}
+    for spec, modes, _mprops in monitors:
+        for _id, width, height, _rate, _preferred, _scales, mode_props in modes:
+            if mode_props.get("is-current"):
+                sizes[spec[0]] = (width, height)
+    ordered = sorted(logical, key=lambda entry: not entry[4])  # the primary first
+    for _x, _y, _scale, _transform, _primary, specs, _lprops in ordered:
+        for spec in specs:
+            if not spec[0].startswith("Meta-") and spec[0] in sizes:
+                return spec[0], sizes[spec[0]]
+    return None
+
+
+class MirrorMonitor:
+    """The PC's screen as it is, to look at (the tablet's mirror): a ScreenCast session of its own that records
+    one real monitor, with no RemoteDesktop session, so nothing can be sent to the PC through it. GNOME's own
+    indicator shows it is being shared. Same callbacks as VirtualMonitor."""
+
+    def __init__(self, on_ready, on_closed=None, connector=None):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.on_ready = on_ready
+        self.on_closed = on_closed or (lambda: None)
+        self.connector = connector
+        self.session = self.stream = None
+        self._sub = self._closed_sub = None
+        self.size = None
+
+    def _call(self, path, iface, method, args=None, rtype=None):
+        return self.bus.call_sync(SC_NAME, path, iface, method, args, GLib.VariantType(rtype) if rtype else None,
+                                  Gio.DBusCallFlags.NONE, -1, None)
+
+    def start(self):
+        found = real_monitor() if self.connector is None else (self.connector, None)
+        if found is None:
+            raise GLib.Error("no screen to show")
+        self.connector, self.size = found
+        self.session = self._call("/org/gnome/Mutter/ScreenCast", SC_NAME, "CreateSession",
+                                  GLib.Variant("(a{sv})", ({},)), "(o)").unpack()[0]
+        # cursor-mode 1 = embedded: the pointer is in the picture.
+        self.stream = self._call(self.session, SC_NAME + ".Session", "RecordMonitor",
+                                 GLib.Variant("(sa{sv})", (self.connector, {"cursor-mode": GLib.Variant("u", 1)})),
+                                 "(o)").unpack()[0]
+        self._sub = self.bus.signal_subscribe(SC_NAME, SC_NAME + ".Stream", "PipeWireStreamAdded", self.stream,
+                                              None, Gio.DBusSignalFlags.NONE, self._stream_added)
+        self._closed_sub = self.bus.signal_subscribe(SC_NAME, SC_NAME + ".Session", "Closed", self.session, None,
+                                                     Gio.DBusSignalFlags.NONE, self._closed)
+        self._call(self.session, SC_NAME + ".Session", "Start")
+        log("mirror: recording", self.connector)
+
+    def _stream_added(self, conn, sender, path, iface, signal, params):
+        node = params.unpack()[0]
+        log("mirror: PipeWire node", node)
+        self.on_ready(node)
+
+    def _closed(self, *_args):
+        if self._closed_sub is None:
+            return  # stop()'s own
+        log("mirror: the screen sharing was closed by GNOME")
+        self._unsubscribe()
+        self.session = None
+        self.on_closed()
+
+    def _unsubscribe(self):
+        for attr in ("_sub", "_closed_sub"):
+            sub = getattr(self, attr)
+            if sub is not None:
+                self.bus.signal_unsubscribe(sub)
+                setattr(self, attr, None)
+
+    def stop(self):
+        self._unsubscribe()
+        if self.session:
+            try:
+                self._call(self.session, SC_NAME + ".Session", "Stop")
+            except GLib.Error as e:
+                log("mirror: stopping the session:", e.message)
+            self.session = None
+
+
 class VirtualMonitor:
     def __init__(self, on_ready, on_closed=None):
         """on_ready(node_id) runs on the GLib loop once PipeWire has the stream;

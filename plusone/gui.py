@@ -389,6 +389,15 @@ class Window(Adw.ApplicationWindow):
         group.add(updates)
         page.add(group)
         group = Adw.PreferencesGroup()
+        # The tablet may ask to look at this screen (docs/MIRROR.md): off until said here.
+        mirror = Adw.SwitchRow(title=_("Let the tablet show this screen"), active=self.settings.allow_mirror,
+                               subtitle=_("From the tablet you take away: it asks, and shows what is on this "
+                                          "PC's main screen. Only to look at: nothing can be touched from "
+                                          "it. GNOME's screen sharing indicator shows while it does"))
+        mirror.connect("notify::active", lambda row, _p: self.app.set_allow_mirror(row.get_active()))
+        group.add(mirror)
+        page.add(group)
+        group = Adw.PreferencesGroup()
         # The Wi-Fi's power saving, off: the tablet's packets no longer wait
         # for the radio to wake (15-30 ms); it takes the user's password.
         self.wifi_row = Adw.SwitchRow(title=_("Low latency Wi-Fi"), active=wifi.low_latency(),
@@ -516,7 +525,9 @@ class Window(Adw.ApplicationWindow):
         searching = link_state == presence.SEARCHING
         self.link_spinner.set_visible(searching)
         self.link_icon.set_visible(not searching)
-        if streaming:
+        if streaming and self.controller.mirroring:
+            text = _("Showing this screen")
+        elif streaming:
             text = _("Second screen")
         elif link_state == presence.CONNECTED:
             text = _("Connected · {path}").format(path=_(by)) if by else _("Connected")
@@ -549,6 +560,8 @@ class Window(Adw.ApplicationWindow):
             return _("Looking for the tablet…")
         mode = getattr(self.controller, "mode", None)
         by = self.app.connected_by()
+        if state == State.STREAMING and getattr(self.controller, "mirroring", False):
+            return _("Showing this screen on the tablet")
         if state == State.STREAMING and mode:
             text = _("Second screen · {width} × {height} at {fps} Hz").format(width=mode[0], height=mode[1],
                                                                               fps=mode[2])

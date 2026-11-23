@@ -32,6 +32,7 @@ except ImportError:  # a Plus One without the link (docs/LINK.md): the link of b
     plusone_link = None
 
 VIDEO, KEYFRAME, PING, PONG, STATS, INPUT = 1, 2, 3, 4, 5, 6
+MIRROR_FPS = 30  # the PC's screen to look at: no more than this a second (power, and the Wi-Fi)
 VIDEO_HEADER = struct.Struct("!BBIHHq")  # kind, flags, frame, index, count, captured
 # H.264 per packet: with the header, nonce and tag, one Ethernet frame.
 PAYLOAD = 1472 - VIDEO_HEADER.size - NONCE.size - TAG
@@ -937,8 +938,9 @@ class AppStreamer:
     """The virtual monitor (or a test pattern), encoded, to the app."""
 
     def __init__(self, source, channel, width, height, fps, bitrate, encoder, on_stats=None, input=None, codec="h264",
-                 on_visible=None, preview=False, on_error=None):
-        """input: an Input for the fingers and the pen, or None.
+                 on_visible=None, preview=False, on_error=None, mirror=False):
+        """input: an Input for the fingers and the pen, or None. mirror: the stream is a real monitor's (its
+        size is its own, not ours): scaled to width x height, with borders where the proportions differ.
         on_visible(shown): from the listening thread, when the app starts or
         stops showing the desktop (left for another app, its screen off).
         on_error(message): on the main loop, if the pipeline fails."""
@@ -965,6 +967,11 @@ class AppStreamer:
                 video += (" ! tee name=preview ! queue max-size-buffers=1 leaky=downstream ! "
                           "videoscale ! video/x-raw,width=960,height=600 ! videoconvert ! "
                           "autovideosink sync=false preview.")
+        elif mirror:
+            video = (f"pipewiresrc path={source} do-timestamp=true always-copy=false keepalive-time=100 ! "
+                     f"video/x-raw,max-framerate={fps}/1 ! videoconvert ! videoscale add-borders=true ! "
+                     f"video/x-raw,format={media.CAPTURE_FORMAT},width={width},height={height},"
+                     f"pixel-aspect-ratio=1/1")
         else:
             # Mutter gives the virtual monitor the stream's max-framerate as
             # its refresh rate; asking for more than the tablet shows only
@@ -1604,7 +1611,7 @@ class AppDisplay:
     patient = True  # (see __init__)
 
     def __init__(self, targets, app_id, mode, bitrate, encoder, touch=True, test=False, preview=False,
-                 on_started=None, on_ended=None, on_paused=None, find=None, patient=True):
+                 on_started=None, on_ended=None, on_paused=None, find=None, patient=True, mirror=False):
         """find(): where the app is now (asked again while it is looked for). patient: it is looked for SEARCH_FOR
         seconds (LOOK without the daemon); not: one try (the engine, looking for a tablet lost for a long while,
         tries again by itself, slowly: engine.reconnect_after)."""
@@ -1612,6 +1619,12 @@ class AppDisplay:
         self.find = find
         self.patient = patient
         self.bitrate, self.encoder, self.touch, self.test = bitrate, encoder, touch, test
+        # The PC's own screen to look at (the tablet asked, docs/MIRROR.md): nothing to touch, no monitor of ours,
+        # and a calmer rate (MIRROR_FPS): it is read, not worked on.
+        self.mirror = mirror
+        if mirror:
+            self.touch = False
+            self.mode = (self.mode[0], self.mode[1], min(self.mode[2], MIRROR_FPS))
         self.preview = preview
         self.on_started = on_started or (lambda mode, screen: None)
         self.on_ended = on_ended or (lambda error, started: None)
@@ -1677,7 +1690,10 @@ class AppDisplay:
                     channels.append(connection.open(device, "display", name, plusone_link.REALTIME))
             packets = LinkPackets(connection, device, *channels)
             offered = media.offered_codecs(self.encoder)
-            packets.control.send(json.dumps({"type": "display", "codecs": offered}).encode())
+            request = {"type": "display", "codecs": offered}
+            if self.mirror:
+                request["mirror"] = True
+            packets.control.send(json.dumps(request).encode())
             answer = packets.control.recv(timeout=10)
             reply = json.loads(answer) if answer else {}
             if not isinstance(reply, dict):
@@ -1724,7 +1740,10 @@ class AppDisplay:
             self.channel = Datagrams()
             if self._stopped.is_set():
                 return  # stop() came meanwhile: its teardown may not have seen the channel
-            reply = self.link.request({"type": "display", "key": self.channel.key.hex(), "port": self.channel.port})
+            request = {"type": "display", "key": self.channel.key.hex(), "port": self.channel.port}
+            if self.mirror:
+                request["mirror"] = True
+            reply = self.link.request(request)
             if reply.get("type") != "display-ready":
                 raise ValueError(f"the app answered {reply.get('type')!r}")
             address = self.link.peer
@@ -1843,9 +1862,14 @@ class AppDisplay:
         if self.test:
             self._stream("test")
             return
-        from .display import VirtualMonitor
-        self.monitor = VirtualMonitor(on_ready=self._stream,
-                                      on_closed=lambda: self._ended(RuntimeError("the screen sharing was stopped")))
+        if self.mirror:
+            from .display import MirrorMonitor
+            self.monitor = MirrorMonitor(on_ready=self._stream,
+                                         on_closed=lambda: self._ended(RuntimeError("the screen sharing was stopped")))
+        else:
+            from .display import VirtualMonitor
+            self.monitor = VirtualMonitor(on_ready=self._stream,
+                                          on_closed=lambda: self._ended(RuntimeError("the screen sharing was stopped")))
         try:
             self.monitor.start()
         except GLib.Error as e:
@@ -1856,7 +1880,7 @@ class AppDisplay:
             return
         width, height, fps = self.mode
         touch = None
-        if self.touch and self.monitor is not None:
+        if self.touch and not self.mirror and self.monitor is not None:
             monitor = self.monitor
             touch = Input(monitor, (width, height), lambda: pen.for_monitor(monitor, (width, height)))
         try:
@@ -1865,7 +1889,7 @@ class AppDisplay:
                                         on_stats=self._stats,
                                         input=touch, codec=self.codec,
                                         on_visible=lambda shown: GLib.idle_add(once(self.on_paused, not shown)),
-                                        preview=self.preview,
+                                        preview=self.preview, mirror=self.mirror,
                                         on_error=lambda message: self._ended(RuntimeError(message)))
             self.streamer.gate(self.gated, self.seat_active)
             self.streamer.start()
@@ -1873,7 +1897,7 @@ class AppDisplay:
             self._ended(e)
             return
         self.started = True
-        if self.monitor is not None and scale_for((width, height)) != 1:
+        if self.monitor is not None and not self.mirror and scale_for((width, height)) != 1:
             GLib.timeout_add(300, self._scale, 5)
         self.on_started(self.mode, self.tablet_size)
 

@@ -180,6 +180,16 @@
     <string name="restart_service_text">Se il PC non trova il tablet: il servizio di Plus One riparte</string>
     <string name="restart">Riavvia</string>
     <string name="restarting_service">Riavvio il servizio…</string>
+    <string name="heading_pc_screen">Lo schermo del PC</string>
+    <string name="show_pc_screen">Mostra lo schermo del PC</string>
+    <string name="show_pc_screen_text">Guarda qui cosa c\'è ancora sul PC. Solo da guardare: quello che tocchi qui non lo raggiunge</string>
+    <string name="show_pc_screen_button">Mostra</string>
+    <string name="mirror_not_connected">Nessun PC collegato ora</string>
+    <string name="mirror_not_allowed">Il PC non lo permette: attiva \"Lascia che il tablet mostri questo schermo\" in Plus One sul PC</string>
+    <string name="mirror_busy">Il PC sta già usando questo tablet come schermo</string>
+    <string name="mirror_other">Questo tablet non è quello in uso sul PC</string>
+    <string name="mirror_unavailable">Il PC non ha uno schermo da mostrare ora</string>
+    <string name="mirror_no_answer">Il PC non ha risposto</string>
     <string name="via">via %1$s</string>
     <string name="switch_lost">Collegamento via %1$s perso: il desktop torna appena c\'è un\'altra via</string>
     <string name="switch_waiting">Cerco un\'altra via verso il PC…</string>

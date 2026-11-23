@@ -54,6 +54,9 @@ class Settings:
     # proportions; and the tablet's screen, as its app last said.
     app_size: str = "auto"
     app_screen: str | None = None
+    # The tablet may ask to look at this PC's screen (docs/MIRROR.md). Off until the user says so here: it
+    # shows what is on the PC to whoever holds the tablet.
+    allow_mirror: bool = False
 
 
 class State:
@@ -129,6 +132,7 @@ class Controller:
         self.app_display = None  # appdisplay.AppDisplay, while the app shows the desktop
         self.gated = (False, True)  # seat.py's (closed, active), for the desktop's streamer
         self.mode = None  # (width, height, fps) of the current session
+        self.mirroring = False  # the session shows this PC's screen on the tablet (the tablet asked), not a second one
         self._running = False
         # Each start() a new one: an older session's callbacks change nothing.
         self._generation = 0
@@ -152,13 +156,15 @@ class Controller:
         self.on_state(state, template, args)
 
     # -- public --------------------------------------------------------------
-    def start(self, _again=False):
-        """The user's connect (_again: the search for a tablet lost, on its turn)."""
+    def start(self, _again=False, mirror=False):
+        """The user's connect (_again: the search for a tablet lost, on its turn); mirror: the tablet asked to
+        see this PC's screen (mirror.py), which ends with the tablet's say and is not looked for again."""
         if self._running:
             return
         if not _again:
             self._cancel_wait()
             self._lost, self._reconnects = False, 0
+            self.mirroring = mirror
         tablet = self.tablets.active()
         if tablet is None:
             self._set_state(State.ERROR, "Pair a tablet first")
@@ -188,6 +194,7 @@ class Controller:
             self._running = False
             self._generation += 1
         self._end_app()
+        self.mirroring = False
         self._set_state(State.IDLE, reason, **args)
 
     # -- the desktop in Plus One's app (appdisplay.py) -----------------------------
@@ -206,7 +213,9 @@ class Controller:
         size = parse_size(s.app_size) or (None, None)  # None: chosen once the tablet says its screen
         mode = (*size, 60)
         self._began_at = time.monotonic()
-        if not self._lost:
+        if self.mirroring:
+            self._set_state(State.CONNECTING, "Showing this screen on {name}…", name=tablet.name)
+        elif not self._lost:
             self._set_state(State.CONNECTING, "Opening the desktop on {name}…", name=tablet.name)
         elif (self.state, self.detail) != (State.CONNECTING, ("Looking for {name} again…", {"name": tablet.name})):
             self._set_state(State.CONNECTING, "Looking for {name} again…", name=tablet.name)  # (not said each try)
@@ -217,10 +226,13 @@ class Controller:
                 self._reconnects = 0
                 self._lost = False
                 self.mode = mode
-                if screen:
+                if screen and not self.mirroring:
                     self.tablets.screen_seen(screen)  # the window offers its sizes
-                self._set_state(State.STREAMING, "{name} · {width}×{height} @ {fps} Hz",
-                                name=tablet.name, width=mode[0], height=mode[1], fps=mode[2])
+                if self.mirroring:
+                    self._set_state(State.STREAMING, "{name} is showing this screen", name=tablet.name)
+                else:
+                    self._set_state(State.STREAMING, "{name} · {width}×{height} @ {fps} Hz",
+                                    name=tablet.name, width=mode[0], height=mode[1], fps=mode[2])
 
         def paused(paused):
             if generation != self._generation or self.state != State.STREAMING:
@@ -236,7 +248,14 @@ class Controller:
                 return
             self.app_display = None
             self.mode = None
-            if was_started:
+            if self.mirroring:
+                # The tablet's own session: not looked for again (it went away with the tablet, or was closed
+                # there: it asks again when it wants to see).
+                log("app display: the mirror ended:", repr(error) if error else "")
+                self.mirroring = False
+                self.stop("The tablet stopped showing this screen" if error is None or isinstance(error, EOFError)
+                          or transient(error) else "The mirror stopped: {error}", error=str(error))
+            elif was_started:
                 log("app display: ended:", repr(error) if error else "")
                 if transient(error) or self._near_a_nudge():
                     # The tablet is off, asleep or moved, or the PC slept or changed networks and the session
@@ -261,7 +280,7 @@ class Controller:
         self.app_display = AppDisplay(targets, tablet.app_id, mode, s.bitrate, self.encoder, touch=s.touch,
                                       test=s.test_pattern, on_started=started, on_ended=ended, on_paused=paused,
                                       find=lambda: self.tablets.targets(tablet),
-                                      patient=not self._lost or self._reconnects <= 1)
+                                      patient=not self._lost or self._reconnects <= 1, mirror=self.mirroring)
         self.app_display.gate(*self.gated)
         self.app_display.start()
 

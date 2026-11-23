@@ -37,7 +37,8 @@ class DisplayHandler(private val service: CompanionService) : Handler {
         val hevc = DisplaySession.hevcDecoder() && (0 until (offered?.length() ?: 0)).any { offered?.optString(it) == "hevc" }
         val datagrams = if (overCore) null else Datagrams(key, link.address, port, receiveBuffer = 4 shl 20)
         val packets = datagrams ?: LinkPackets(media!!, input, DisplaySession.INPUT)
-        show(service, DisplaySession(packets, hevc), link.pc, codec = if (hevc) "hevc" else "h264",
+        // "mirror": this PC's own screen, to look at (the tablet asked: MirrorAsk): nothing touched is sent.
+        show(service, DisplaySession(packets, hevc, viewOnly = request.optBoolean("mirror")), link.pc, codec = if (hevc) "hevc" else "h264",
             ready = { link.send(if (datagrams != null) it.put("port", datagrams.port) else it) },
             hold = { link.hold() },
             end = { link.close() })

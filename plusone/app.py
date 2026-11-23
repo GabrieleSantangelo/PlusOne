@@ -31,6 +31,7 @@ from .engine import Controller, Settings, State  # noqa: E402
 from .i18n import _  # noqa: E402
 from .resume import LONG_SLEEP, Resume, drop_sessions  # noqa: E402
 from . import presence  # noqa: E402
+from .mirror import Mirror  # noqa: E402
 from .signing import Signing  # noqa: E402
 from .devices import SPEAKERS_NAME, BluetoothAudio, Devices, make_default_sink  # noqa: E402
 from .link import BleNearby, Discovery, Nearby, Tablets  # noqa: E402
@@ -277,6 +278,7 @@ class PlusOneApp(Adw.Application):
         self.self_update = SelfUpdate(self)
         self._device_states = {}  # the camera's, the microphone's and the speakers', as last notified
         self.devices = Devices(self)
+        self.mirror = Mirror(self)  # the tablet may ask to see this screen, if the user allows it
         self.started = False  # do_startup ran: the Plus One running, not a second one of a moment
 
     # -- GApplication ------------------------------------------------------
@@ -300,6 +302,7 @@ class PlusOneApp(Adw.Application):
         # Plus One) makes them too, and turned it on under the speakers.
         BluetoothAudio.restore()
         self.started = True
+        self.mirror.apply()
         self.devices.apply()
         # The desktop locked or another user's in front: the tablet's input
         # reaches nothing, its camera and microphone pause (SEC-22).
@@ -346,6 +349,7 @@ class PlusOneApp(Adw.Application):
 
     def do_shutdown(self):
         self.resume.stop()
+        self.mirror.close()
         self.devices.shutdown()  # the microphone's source goes with Plus One
         Adw.Application.do_shutdown(self)
 
@@ -474,11 +478,12 @@ class PlusOneApp(Adw.Application):
             listener()
 
     def _link_up(self, link):
-        """plus-one-link there (again: it may have restarted): our settings to it."""
+        """plus-one-link there (again: it may have restarted): our settings to it, and what we serve."""
         try:
             link.use_usb(self.settings.cable)
         except (OSError, ValueError, plusone_link.LinkError):
             pass
+        GLib.idle_add(once(self.mirror.apply))
 
     def set_cable(self, enabled):
         if enabled == self.settings.cable:
@@ -564,7 +569,12 @@ class PlusOneApp(Adw.Application):
         if again:
             return
         title, detail = self.status_text()
-        if state == State.STREAMING:
+        if state == State.STREAMING and self.controller.mirroring:
+            # Someone looks at this screen through the tablet: said, with the way to stop it.
+            note = Gio.Notification.new(_("The tablet is showing this screen"))
+            note.set_body(_("Nothing on it can be touched from the tablet."))
+            note.add_button(_("Stop"), "app.disconnect")
+        elif state == State.STREAMING:
             note = Gio.Notification.new(_("Tablet connected"))
             note.set_body(detail)
             note.add_button(_("Disconnect"), "app.disconnect")
@@ -715,6 +725,34 @@ class PlusOneApp(Adw.Application):
             drop_sessions()
             GLib.idle_add(once(rearm))
         threading.Thread(target=drop, name="plusone-search", daemon=True).start()
+
+    def start_mirror(self, device):
+        """On the main loop: the tablet asked to see this PC's screen (mirror.py); None if it is shown now, or
+        why not."""
+        from . import display, mirror
+        tablet = self.tablets.active()
+        in_use = tablet is not None and bool(device) and (device.startswith(tablet.app_id) or tablet.app_id.startswith(device)
+                                                          or device == tablet.fingerprint)
+        try:
+            has_screen = display.real_monitor() is not None
+        except Exception:  # noqa: BLE001 - no Mutter: nothing to record
+            has_screen = False
+        why = mirror.decide(self.settings.allow_mirror, self.controller.running, in_use, has_screen)
+        if why is None:
+            log("the tablet asked to see this screen: shown")
+            self.controller.start(mirror=True)
+        else:
+            log("the tablet asked to see this screen: refused,", why)
+        return why
+
+    def set_allow_mirror(self, allowed):
+        if allowed == self.settings.allow_mirror:
+            return
+        self.settings.allow_mirror = allowed
+        save_settings(self.settings)
+        self.mirror.apply()
+        for listener in list(self.listeners):
+            listener()
 
     def can_restart_link(self):
         """Whether plus-one-link is a service of this user's (not in the Flatpak, which has none)."""

@@ -31,7 +31,9 @@ import io.github.gabrielesantangelo.plusone.link.Packets
  * decoded here is measured, not guessed. (Not to the glass: MediaCodec's
  * "rendered" times only gave back the time it was released with.)
  */
-class DisplaySession(private val packets: Packets, private val hevc: Boolean = false) {
+class DisplaySession(private val packets: Packets, private val hevc: Boolean = false,
+                     /** The PC's own screen to look at (the tablet asked, MirrorAsk): nothing touched here goes to it. */
+                     val viewOnly: Boolean = false) {
     private val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
     /** The PC's id over the link's core (its path is LinkStatus's); null over the link of before. */
     val device: String? = (packets as? io.github.gabrielesantangelo.plusone.link.LinkPackets)?.device
