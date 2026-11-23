@@ -18,10 +18,11 @@ passes. WebRTC stays as the fallback for a tablet or a PC that does not have thi
 
 ## Choosing the transport
 
-The tablet advertises feature `microphone` at **version 2** (`Handler.linkVersion`); 1 is a
-tablet of before. The PC uses the link when `features["microphone"] >= 2` and
+The tablet advertises feature `microphone` at **version 2** (`Handler.linkVersion`) if it has an
+`audio/opus` encoder (`LinkEncoders`); 1 is a tablet of before or one without it. The PC uses the link when `features["microphone"] >= 2` and
 `PLUSONE_MICROPHONE` is not `webrtc` (`link` forces it); else WebRTC as today. A request with
-`sdp` and no `transport` is answered with WebRTC as before.
+`sdp` and no `transport` is answered with WebRTC as before. A session over the link refused
+`unavailable` makes the PC's next sessions of that feed go over WebRTC (as for the camera).
 
 ## Messages on the control channel (JSON)
 

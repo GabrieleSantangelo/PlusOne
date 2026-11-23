@@ -1,5 +1,31 @@
 #!/bin/sh
 set -e
+# The static webcam option of a module older than 0.15 (docs/PRESENCE.md, "The fallback"): the
+# extracted function is what tests/test_packaging.py runs (CAMERA_STATIC_CONF, modinfo and dpkg are
+# the test's to replace). Best effort: nothing here may fail the install.
+camera_static_conf=${CAMERA_STATIC_CONF:-/etc/modprobe.d/plus-one-camera.conf}
+camera_static_text='# Written by the plus-one package for a v4l2loopback older than 0.15, which cannot make devices
+# while it runs: the one webcam is made when the module loads. Removed when that module is newer.
+options v4l2loopback devices=1 exclusive_caps=1 card_label="Plus One tablet camera"'
+camera_conf_changed=
+# camera_static_options: /etc/modprobe.d/plus-one-camera.conf (it hides the package's own, in /usr/lib,
+# which says devices=0) holds the single static device while the module is older than 0.15 (Debian's and
+# Ubuntu's dkms: 0.12.x, whose control cannot make devices), and is not there otherwise. A file that is
+# not exactly what this wrote is the user's, and is left as it is.
+camera_static_options() {
+    version=$(modinfo -F version v4l2loopback 2>/dev/null) || version=
+    if [ -n "$version" ] && dpkg --compare-versions "$version" lt 0.15 2>/dev/null; then
+        if [ ! -e "$camera_static_conf" ]; then
+            if printf '%s\n' "$camera_static_text" > "$camera_static_conf" 2>/dev/null; then
+                camera_conf_changed=1
+            fi
+        fi
+    elif [ -f "$camera_static_conf" ] && [ "$(cat "$camera_static_conf" 2>/dev/null)" = "$camera_static_text" ]; then
+        rm -f "$camera_static_conf" 2>/dev/null || true
+        camera_conf_changed=1
+    fi
+    return 0
+}
 if [ "$1" = "configure" ]; then
     # Not in a chroot or an image being built: no modules, no devices there.
     if [ -d /run/systemd/system ] && ! ischroot 2>/dev/null; then
@@ -30,6 +56,9 @@ if [ "$1" = "configure" ]; then
         # A copy of the old two-device options in /etc (an older README said to put it there):
         # it has the file's own name, so it hides this package's new one for good. Taken away only
         # when it is exactly the old text, never a file the user changed.
+        # A module older than 0.15 cannot make devices at run time: the one webcam is a static device,
+        # set before the module is loaded again below.
+        camera_static_options || true
         copy=/etc/modprobe.d/plus-one-camera-options.conf
         if [ -f "$copy" ] && [ "$(grep -v '^[[:space:]]*#' "$copy" | grep -v '^[[:space:]]*$')" = \
             'options v4l2loopback devices=2 exclusive_caps=1,0 card_label="Plus One tablet camera,Plus One tablet camera"' ]; then
@@ -42,7 +71,8 @@ if [ "$1" = "configure" ]; then
                 case "$(readlink -f "$dev")" in */virtual/*) ;; *) continue ;; esac  # (a camera, not a loopback)
                 case "$(cat "$dev/name" 2>/dev/null)" in "Plus One tablet camera"*) ours=1 ;; *) other=1 ;; esac
             done
-            if [ -n "$ours" ] && [ -z "$other" ]; then
+            # (also a module loaded with no device at all, when the options above changed)
+            if [ -z "$other" ] && { [ -n "$ours" ] || [ -n "$camera_conf_changed" ]; }; then
                 modprobe -r v4l2loopback 2>/dev/null || true
             fi
         fi

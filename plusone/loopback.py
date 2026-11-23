@@ -37,6 +37,13 @@ MIN_SIZE = (2, 1)  # the module's own limits: what the tablet's picture is turne
 MAX_SIZE = (8192, 8192)
 
 
+class Unsupported(OSError):
+    """The module has no such control: an older v4l2loopback than 0.15 (Debian's and Ubuntu's dkms
+    package is 0.12.x), whose control ioctls have other numbers and no config struct. The control node
+    answers ENOTTY, or EINVAL for a request of a size it does not know. Nothing can be made through it:
+    the devices its options made are what there is (a static one: packaging/debian/postinst)."""
+
+
 def config(label, exclusive_caps=True, number=-1):
     """The bytes of a config for CTL_ADD: card_label label, announce_all_caps 0 (the device says
     it is a camera only once something writes to it, as Chrome and Discord need: exclusive_caps),
@@ -72,13 +79,25 @@ class Loopback:
             os.close(fd)
 
     def add(self, label, exclusive_caps=True):
-        """A new device, its number: OSError if the module says no."""
+        """A new device, its number: OSError if the module says no; Unsupported if it is too old to
+        be asked (ENOTTY, EINVAL)."""
         # A buffer that can change, or ioctl gives the bytes back and not the number.
-        return self._call(CTL_ADD, bytearray(config(label, exclusive_caps)))
+        try:
+            return self._call(CTL_ADD, bytearray(config(label, exclusive_caps)))
+        except OSError as e:
+            if e.errno in (errno.ENOTTY, errno.EINVAL):
+                raise Unsupported(e.errno, "v4l2loopback is older than 0.15") from e
+            raise
 
     def remove(self, number):
-        """The device gone; OSError(EBUSY) while a program has it open, ENODEV if there is none."""
-        self._call(CTL_REMOVE, number)
+        """The device gone; OSError(EBUSY) while any program has the device open, ENODEV if there is none;
+        Unsupported on a module too old to be asked (ENOTTY)."""
+        try:
+            self._call(CTL_REMOVE, number)
+        except OSError as e:
+            if e.errno == errno.ENOTTY:
+                raise Unsupported(e.errno, "v4l2loopback is older than 0.15") from e
+            raise
 
     def query(self, number):
         """(card label, announces all caps) of that device, or None if there is none."""

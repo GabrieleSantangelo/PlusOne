@@ -220,6 +220,18 @@ def test_the_answer_must_be_opus_48k_mono():
         receiver.close()
 
 
+def test_the_decoders_queue_is_bounded_and_drops_the_oldest():
+    receiver = receiver_with()
+    try:
+        receiver.answer(ANSWER)
+        source = receiver._source
+        assert source.get_property("max-buffers") == miclink.QUEUE_MAX
+        assert source.get_property("max-bytes") == 0
+        assert source.get_property("leaky-type") == 2  # downstream: the oldest go
+    finally:
+        receiver.close()
+
+
 def test_a_chain_that_cannot_start_ends_the_pipeline_and_the_answer():
     def broken(pipeline):
         raise RuntimeError("no stream")
@@ -442,6 +454,11 @@ def test_the_microphone_serves_mic_media_once_and_stops_with_the_microphone(monk
         def start(self):
             pass
 
+        def alive(self):
+            return not self.dead
+
+        dead = False
+
         def register(self, use, session):
             pass
 
@@ -456,6 +473,10 @@ def test_the_microphone_serves_mic_media_once_and_stops_with_the_microphone(monk
     first = mic._by_link("ab12cd34")
     second = mic._by_link("00000001")  # the session made again: the same service
     assert len(started) == 1 and started[0].feature == "mic-media" and first.offered == ["opus"]
+    # plus-one-link restarted: its serving thread is gone, the media is closed and made again.
+    started[0].dead = True
+    third = mic._by_link("00000002")
+    assert len(started) == 2 and started[0].closed and mic._media is started[1] and third.media is started[1]
     first.close()
     second.close()
     mic.feed = None

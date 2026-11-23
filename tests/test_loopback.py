@@ -157,3 +157,38 @@ def test_waiting_for_the_node(tmp_path, monkeypatch):
     assert not loopback.wait_for_node(str(node), timeout=0.05)
     node.write_bytes(b"")
     assert loopback.wait_for_node(str(node), timeout=0.05)
+
+
+@pytest.mark.parametrize("code", [errno.ENOTTY, errno.EINVAL])
+def test_an_old_module_cannot_be_asked_to_make_a_device(tmp_path, code):
+    # v4l2loopback 0.12.x (Debian's, Ubuntu's): other ioctl numbers, no config struct.
+    node = tmp_path / "v4l2loopback"
+    node.write_bytes(b"")
+
+    def old(fd, request, argument):
+        raise OSError(code, "old module")
+    camera = loopback.Loopback(str(node), ioctl=old)
+    with pytest.raises(loopback.Unsupported):
+        camera.add("Plus One tablet camera")
+    assert issubclass(loopback.Unsupported, OSError)
+
+
+def test_an_old_module_cannot_remove_through_the_control_either(tmp_path):
+    node = tmp_path / "v4l2loopback"
+    node.write_bytes(b"")
+
+    def old(fd, request, argument):
+        raise OSError(errno.ENOTTY, "old module")
+    with pytest.raises(loopback.Unsupported):
+        loopback.Loopback(str(node), ioctl=old).remove(3)
+
+
+def test_other_errors_of_the_module_stay_what_they_are(tmp_path):
+    node = tmp_path / "v4l2loopback"
+    node.write_bytes(b"")
+
+    def full(fd, request, argument):
+        raise OSError(errno.ENOMEM, "no memory")
+    with pytest.raises(OSError) as error:
+        loopback.Loopback(str(node), ioctl=full).add("x")
+    assert error.value.errno == errno.ENOMEM and not isinstance(error.value, loopback.Unsupported)

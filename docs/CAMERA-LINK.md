@@ -24,11 +24,14 @@ fallback for a tablet or a PC that does not have this.
 ## Choosing the transport
 
 The tablet advertises feature `camera` at **version 2** (`Handler.linkVersion`);
-version 1 is a tablet of before. The PC (`devices.py`) uses the link when
+version 1 is a tablet of before, or a tablet with no AVC or HEVC encoder in `MediaCodecList`
+(`LinkEncoders`, looked up once). The PC (`devices.py`) uses the link when
 `devices()[i]["features"]["camera"] >= 2` and `PLUSONE_CAMERA` is not `webrtc`;
 else WebRTC as today. `PLUSONE_CAMERA=link` on the PC forces the link (tests).
 A tablet at version 2 that gets a request with `sdp` and no `transport` answers
-WebRTC as before.
+WebRTC as before. A session over the link that the tablet refuses `unavailable`
+(it advertises the feature and cannot serve it) makes the PC's next sessions of that
+feed go over WebRTC, until the tablet in use is another or the feed is started again.
 
 ## Messages on the control channel (JSON, as now)
 
@@ -70,8 +73,9 @@ PC and tablet agree it, so that H.265 is used when both have it and H.264 otherw
   `PLUSONE_CODEC=h264` on the PC offers only `["h264"]` (as the display's does).
   A request without `codecs` is a PC of before: H.264.
 - The tablet picks **the first of the PC's offers that it can encode**, encodes with it
-  and answers with the one it really uses. If none is common it refuses
-  with the reason `unavailable` (the PC asks again later, as for any `unavailable`).
+  and answers with the one it really uses. If none of the offers is one it can encode
+  it answers `h264` (`CameraCodecs.choose`: every tablet has an H.264 encoder); a PC that
+  did not offer it fails the session (it answers a codec it did not ask for), and asks again.
 - The PC builds its decode chain when it has the answer, as the codec is known only
   then. The channel may open before the answer arrives: the PC keeps the first
   frames (30 at most) and decodes them once the chain is up.

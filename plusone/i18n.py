@@ -203,6 +203,7 @@ _IT = {
     "Tablet camera": "Fotocamera del tablet",
     "Tablet microphone": "Microfono del tablet",
     "Needs the v4l2loopback module: see the README": "Serve il modulo v4l2loopback: vedi il README",
+    "The webcam needs v4l2loopback 0.15 or newer": "La webcam richiede v4l2loopback 0.15 o successivo",
     "Needs PipeWire's pactl and pw-link": "Servono pactl e pw-link di PipeWire",
     "Needs an H.264 decoder: gstreamer1.0-libav": "Serve un decodificatore H.264: gstreamer1.0-libav",
     "The webcam module is loaded with other settings: it applies after a restart":

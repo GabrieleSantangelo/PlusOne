@@ -937,6 +937,80 @@ def test_a_link_that_cannot_be_served_falls_back_to_webrtc(monkeypatch):
     feed._thread.join(5)
 
 
+def test_a_tablet_that_refuses_the_link_as_unavailable_gets_webrtc_from_the_next_session(monkeypatch):
+    monkeypatch.delenv("PLUSONE_CAMERA", raising=False)
+    monkeypatch.setattr(devices, "RETRY", 0.05)
+    tablets, said = [], []
+    monkeypatch.setattr(devices, "log", lambda *parts: said.append(" ".join(str(p) for p in parts)))
+
+    def connect(app_id, kind):
+        # The tablet says it has the link (version 2), refuses it "unavailable", and answers the offer.
+        tablets.append(channel_link(2, {"type": "refused", "reason": "unavailable"}) if len(tablets) == 0
+                       else channel_link(2, {"type": "answer", "sdp": "v=0 answer"}))
+        return tablets[-1]
+    monkeypatch.setattr(devices.channels, "connect", connect)
+    ready, made, webrtc, problems = [], [], [], []
+    feed = devices.Feed({"type": "camera"}, lambda: ([], "a1b2"),
+                        lambda: webrtc.append(FakeReceiver()) or webrtc[-1], lambda: ready.append(1),
+                        problems.append, by_link=lambda use: made.append(FakeLinkReceiver()) or made[-1])
+    feed.start()
+    assert spin(lambda: ready)
+    assert len(made) == 1 and problems == ["unavailable"]  # the first went over the link, and was refused
+    assert tablets[0].control.sent[0]["transport"] == "link"
+    assert "sdp" in tablets[1].control.sent[0] and "transport" not in tablets[1].control.sent[0]  # the next: WebRTC
+    assert len(webrtc) == 1 and feed._webrtc_for == "a1b2"
+    assert any("over WebRTC from now on" in line for line in said)
+    feed.stop()
+    feed._thread.join(5)
+    # The feed started again: the link is tried anew.
+    feed.start()
+    assert feed._webrtc_for is None
+    feed.stop()
+    feed._thread.join(5)
+
+
+def test_the_webrtc_flag_is_for_the_tablet_that_refused_and_not_for_another(monkeypatch):
+    monkeypatch.delenv("PLUSONE_CAMERA", raising=False)
+    made = []
+    feed = devices.Feed({"type": "camera"}, None, None, None, lambda reason: None,
+                        by_link=lambda use: made.append(1) or object())
+    tablet = channel_link(2)
+    assert feed._by_link(tablet) is not None  # no flag: the link
+    feed._webrtc_for = "a1b2"
+    assert feed._by_link(tablet) is None  # flagged: WebRTC, by_link not even asked
+    assert len(made) == 1
+    # The tablet in use changed: the session's start forgets it.
+    tablets = []
+    monkeypatch.setattr(devices.channels, "connect", lambda app_id, kind: tablets.append(app_id) or None)
+    monkeypatch.setattr(link, "connect", lambda targets, expect: (_ for _ in ()).throw(OSError("away")))
+    feed.where = lambda: ([("10.0.0.9", 1)], "other-tablet")
+    feed._wanted.set()
+    feed._session("camera")
+    assert feed._webrtc_for is None
+    feed._wanted.clear()
+
+
+def test_a_refusal_that_is_not_unavailable_or_not_over_the_link_sets_no_flag(monkeypatch):
+    monkeypatch.delenv("PLUSONE_CAMERA", raising=False)
+    monkeypatch.setattr(devices, "RETRY", 0.05)
+    monkeypatch.setattr(devices, "REFUSED_RETRY", 0.05)
+    tablets = []
+
+    def connect(app_id, kind):
+        reason = "permission" if not tablets else "unavailable"
+        tablets.append(channel_link(2 if len(tablets) == 0 else 1, {"type": "refused", "reason": reason}))
+        return tablets[-1]
+    monkeypatch.setattr(devices.channels, "connect", connect)
+    feed = devices.Feed({"type": "camera"}, lambda: ([], "a1b2"), FakeReceiver, lambda: None, lambda reason: None,
+                        by_link=lambda use: FakeLinkReceiver())
+    feed.start()
+    assert spin(lambda: len(tablets) >= 3)
+    feed.stop()
+    feed._thread.join(5)
+    # "permission" over the link, and "unavailable" over WebRTC (the tablet of before): neither flags.
+    assert feed._webrtc_for is None
+
+
 def test_the_link_session_is_held_like_webrtcs_and_logs_its_counters(monkeypatch):
     # packets = pieces received, lost = frames given up, nacks 0, key frames asked.
     monkeypatch.setenv("PLUSONE_CAMERA", "link")
@@ -985,8 +1059,13 @@ def test_the_camera_serves_the_media_channel_once_and_stops_with_the_camera(monk
             started.append(self)
             self.closed = False
 
+        dead = False
+
         def start(self):
             pass
+
+        def alive(self):
+            return not self.dead
 
         def register(self, use, session):
             pass
@@ -1002,13 +1081,19 @@ def test_the_camera_serves_the_media_channel_once_and_stops_with_the_camera(monk
     first = camera._by_link("ab12cd34")
     second = camera._by_link("00000001")  # the session made again: the same service
     assert len(started) == 1 and camera._link_session is second
+    # plus-one-link restarted: its serving thread is gone, the media is closed and made again.
+    started[0].dead = True
+    third = camera._by_link("00000003")
+    assert len(started) == 2 and started[0].closed and camera._media is started[1]
+    assert third.media is started[1]
     first.close()
     second.close()
+    third.close()
     camera.feed = None
     with pytest.raises(RuntimeError):
         camera._by_link("00000002")  # stopped meanwhile: nothing served again
     camera.disable()
-    assert started[0].closed and camera._media is None
+    assert started[1].closed and camera._media is None
 
 
 def test_the_decode_chain_is_the_gpus_where_there_is_one(monkeypatch):
@@ -1196,17 +1281,26 @@ class FakeLoopback:
     def __init__(self, usable=True, first=7):
         self._usable, self.next = usable, first
         self.calls, self.busy = [], set()
+        self.old = False  # a module older than 0.15: the control answers ENOTTY
+        self.fail_add = 0  # the next adds fail, as a transient error
 
     def usable(self):
         return self._usable
 
     def add(self, label, exclusive_caps=True):
         self.calls.append(("add", label))
+        if self.old:
+            raise devices.loopback.Unsupported(25, "old")
+        if self.fail_add:
+            self.fail_add -= 1
+            raise OSError(5, "transient")
         number, self.next = self.next, self.next + 1
         return number
 
     def remove(self, number):
         self.calls.append(("remove", number))
+        if self.old:
+            raise devices.loopback.Unsupported(25, "old")
         if number in self.busy:
             raise OSError(16, "busy")
 
@@ -1376,6 +1470,134 @@ def test_no_control_and_no_device_says_what_is_missing(camera_world, monkeypatch
     assert camera.state == "setup"
 
 
+def test_an_old_module_with_no_device_says_so_without_a_command_and_does_not_retry(camera_world, monkeypatch):
+    camera, control = camera_world.camera, camera_world.control
+    later = []
+    monkeypatch.setattr(devices.GLib, "timeout_add_seconds", lambda seconds, call: later.append(call) or 1)
+    control.old = True
+    camera_world.presence.present = True
+    camera.enable()
+    camera.enable()
+    assert camera.state == "setup" and camera.module_old and camera.writers == [] and camera.paths == []
+    said = [line for line in camera_world.logged if "older than 0.15" in line]
+    assert said == ["camera: this v4l2loopback is older than 0.15: no webcam device can be made"]  # once
+    assert later == [] and camera._retry_timer is None  # it stays so: nothing to try again
+    from plusone import gui
+    text = gui.device_status("camera", camera.state, camera.users, camera.module_old)
+    assert "0.15" in text and "sudo" not in text and "modprobe" not in text
+    assert gui.device_status("camera", "setup") != text  # (the other setup state keeps its own words)
+    assert "The webcam needs v4l2loopback 0.15 or newer" in i18n_keys()
+    camera.disable()
+    assert not camera.module_old
+
+
+def i18n_keys():
+    from plusone import i18n
+    return i18n._IT
+
+
+def test_an_old_module_with_its_static_device_writes_to_that_one_only(camera_world):
+    camera, control = camera_world.camera, camera_world.control
+    control.old = True
+    camera_world.existing = ["/dev/video4", "/dev/video5"]  # (never two: only one is written to)
+    camera_world.presence.present = True
+    camera.enable()
+    assert camera.state == "ready" and camera.paths == ["/dev/video4"] and len(camera.writers) == 1
+    assert not camera._dynamic and not camera.module_old
+    camera.disable()
+    # The module's own devices are not Plus One's to remove: only the first attempt, through the control, was made.
+    assert control.calls == [("remove", 4)]
+
+
+def test_a_device_that_could_not_be_made_is_tried_again_while_the_tablet_answers(camera_world, monkeypatch):
+    camera, control = camera_world.camera, camera_world.control
+    later = []
+    monkeypatch.setattr(devices.GLib, "timeout_add_seconds", lambda seconds, call: later.append((seconds, call)) or 99)
+    removed = []
+    monkeypatch.setattr(devices.GLib, "source_remove", removed.append)
+    control.fail_add = 2
+    camera_world.presence.present = True
+    camera.enable()
+    assert camera.state == "setup" and not camera.module_old and camera.writers == []
+    assert [seconds for seconds, _ in later] == [devices.UP_RETRY] == [5]
+    later.pop()[1]()  # the timer: fails again
+    assert camera.state == "setup" and len(later) == 1
+    later.pop()[1]()  # and then it is made
+    assert camera.state == "ready" and camera.paths == ["/dev/video7"] and later == []
+    assert camera._tries == 0 and camera._retry_timer is None
+
+
+def test_the_retry_is_bounded_and_ends_with_the_tablet_or_the_switch(camera_world, monkeypatch):
+    camera, control = camera_world.camera, camera_world.control
+    later = []
+    monkeypatch.setattr(devices.GLib, "timeout_add_seconds", lambda seconds, call: later.append(call) or 99)
+    removed = []
+    monkeypatch.setattr(devices.GLib, "source_remove", removed.append)
+    control.fail_add = 1000
+    camera_world.presence.present = True
+    camera.enable()
+    for _ in range(devices.UP_TRIES + 3):
+        if later:
+            later.pop()()
+    assert control.calls.count(("add", devices.CAMERA_LABEL)) == 1 + devices.UP_TRIES  # the first, and five more
+    assert later == [] and camera.state == "setup"
+    # The tablet answers anew: a fresh set of tries.
+    camera.presence_changed(True)
+    assert len(later) == 1
+    # Switched off while one is waiting: cancelled.
+    camera.disable()
+    assert removed == [99] and camera._retry_timer is None and camera._tries == 0
+    later.clear()
+    # The tablet gone while one is waiting: the retry does nothing, and nothing is scheduled by it.
+    camera_world.presence.present = True
+    camera.enable()
+    assert camera._retry_timer == 99
+    camera_world.presence.present = False
+    timer = later.pop()
+    adds = control.calls.count(("add", devices.CAMERA_LABEL))
+    timer()
+    assert control.calls.count(("add", devices.CAMERA_LABEL)) == adds and later == []
+
+
+def test_the_retry_decision():
+    camera = devices.Camera.__new__(devices.Camera)
+    camera._on, camera.writers, camera._tries = True, [], 0
+    camera.presence = types.SimpleNamespace(present=True)
+    assert camera._may_retry()
+    camera._tries = devices.UP_TRIES
+    assert not camera._may_retry()
+    camera._tries = 0
+    camera.presence.present = False
+    assert not camera._may_retry()
+    camera.presence.present, camera._on = True, False
+    assert not camera._may_retry()
+    camera._on, camera.writers = True, [object()]
+    assert not camera._may_retry()
+
+
+def test_the_key_frame_reads_the_session_once():
+    camera = devices.Camera.__new__(devices.Camera)
+    asked = []
+
+    class Racy:
+        """_link_session, set to None by another thread between two reads."""
+        reads = 0
+
+        @property
+        def value(self):
+            Racy.reads += 1
+            return types.SimpleNamespace(request_key_frame=lambda: asked.append(1)) if Racy.reads == 1 else None
+    racy = Racy()
+    devices.Camera._link_session = property(lambda self: racy.value)
+    try:
+        camera._chain = None
+        camera._key_frame()  # a second read would give None, and then fall through to the chain
+    finally:
+        del devices.Camera._link_session
+        devices.Camera._link_session = None
+    assert asked == [1] and Racy.reads == 1
+
+
 def test_no_text_tells_the_user_to_run_a_command():
     from plusone import gui, i18n
     for kind in ("camera", "microphone", "speakers"):
@@ -1465,6 +1687,27 @@ def test_the_node_stays_while_a_program_is_linked_to_it(audio_world):
                                    read_line_async=lambda *args: None)
     node._line(stream, None, node.watch)
     assert audio_world.ran[-1] == ["unload-module", "42"] and node.module is None and node.state == "waiting"
+
+
+def test_the_links_reader_goes_on_when_the_node_stays_after_the_last_link(audio_world):
+    node = audio_world.node
+    node.presence.present = True
+    node.enable()
+    devices.counted(node.links, "+", ("plusone_test:capture_MONO", "app:input_MONO"))
+    node._leave_pending = True  # (the tablet answers again, and nothing has told the device yet)
+    node._parser = devices.LinkParser()
+    armed = []
+    stream = types.SimpleNamespace(read_line_finish_utf8=lambda result: ("-   plusone_test:capture_MONO -> app:input_MONO", 0),
+                                   read_line_async=lambda *args: armed.append(args))
+    node._line(stream, None, node.watch)
+    assert node.module == "42" and armed  # not unloaded, and the next line is waited for
+    # And when the node does go, the reader ends with it.
+    node.presence.present = False
+    devices.counted(node.links, "+", ("plusone_test:capture_MONO", "app:input_MONO"))
+    node._leave_pending = True
+    armed.clear()
+    node._line(stream, None, node.watch)
+    assert node.module is None and armed == []
 
 
 def test_the_node_stays_when_the_tablet_is_back_before_the_program_lets_go(audio_world):

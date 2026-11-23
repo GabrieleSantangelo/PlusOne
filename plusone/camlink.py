@@ -40,6 +40,12 @@ ASK_MIN = 0.3  # seconds between two key frame requests, the tablet makes at mos
 ASK_AGAIN = 1.0  # seconds a key frame that does not come is waited for before asking again
 GRACE = 0.25  # seconds a whole frame waits for an older one that is incomplete (QUIC sends it again) before that is given up
 MAX_HELD = 8  # frames pending at most: more, or a number that far ahead, and the oldest are given up
+# What a peer that is not the app may send (the tablet is paired, but the channel's bytes are still read as hostile):
+MAX_COUNT = 4096  # pieces of a frame at most (a 1080p key frame is about 150 KB: 110 pieces)
+MAX_DATAGRAM = 1380  # bytes of data in a piece at most (what the tablet's sender cuts to)
+MAX_AHEAD = 65536  # frames a number may be after the next expected: more is no numbering of this channel's
+MAX_BYTES = 24_000_000  # bytes held across the pending frames at most: more, and the oldest are given up
+DECODE_BEHIND_BYTES = 2_000_000  # bytes waiting in the decoder's source: more, and frames are dropped until a key frame
 READ_TICK = 0.05  # seconds the reader waits for a message while a frame is held (FrameAssembler.tick)
 IDLE_TICK = 0.2  # ... and otherwise, before it looks whether it is wanted still
 
@@ -73,6 +79,12 @@ class FrameAssembler:
     whole key frame resyncs at once, whatever is incomplete before it. Nothing
     is decoded either before the first key frame.
 
+    Bounds, for a peer that is not trusted: a piece of more than MAX_COUNT
+    pieces to its frame or more than MAX_DATAGRAM bytes of data, or a number
+    more than MAX_AHEAD frames after the next expected, is malformed (taken
+    for nothing, the numbering stays); more than MAX_BYTES held across the
+    pending frames and the oldest are given up, as for MAX_HELD.
+
     Counters: pieces (taken), frames (whole), given_up (frames that never
     came whole), late (pieces of a frame emitted or given up already),
     duplicates, malformed, skipped (whole frames not decoded for lack of a
@@ -86,8 +98,15 @@ class FrameAssembler:
         """A new numbering (another channel): nothing known, a key frame first."""
         self._next = None  # the number of the next frame to emit (or give up)
         self._pending = {}  # number -> [count, key, captured, {index: data}, whole_at (None: not whole)]
+        self._bytes = 0  # the data held in _pending
         self.synced = False  # the next frame may be decoded
         self.needs_keyframe = False
+
+    def lose_sync(self):
+        """What is decoded is not keeping up: frames are dropped (by the caller) and the
+        next one decoded must be a key frame, which needs_keyframe says is wanted."""
+        self.synced = False
+        self.needs_keyframe = True
 
     @property
     def holding(self):
@@ -103,7 +122,8 @@ class FrameAssembler:
             self.malformed += 1
             return self.tick(now)
         flags, number, index, count, captured = PIECE.unpack_from(message)
-        if count == 0 or index >= count:
+        if (count == 0 or index >= count or count > MAX_COUNT or len(message) - PIECE.size > MAX_DATAGRAM
+                or (self._next is not None and _ahead(number, self._next) > MAX_AHEAD)):
             self.malformed += 1
             return self.tick(now)
         if self._next is None:
@@ -123,11 +143,16 @@ class FrameAssembler:
             self.duplicates += 1
         else:
             entry[3][index] = message[PIECE.size:]
+            self._bytes += len(entry[3][index])
             entry[1] = entry[1] or bool(flags & KEY)
             self.pieces += 1
             if len(entry[3]) == count:
                 entry[4] = now
                 self.frames += 1
+            while self._bytes > MAX_BYTES and self._pending:
+                # More held than a link of this speed has any use for: the oldest go, as for MAX_HELD.
+                oldest = min(self._pending, key=lambda n: _ahead(n, self._next))
+                self._give_up((oldest + 1) & 0xFFFFFFFF)
         return self.tick(now)
 
     def tick(self, now=None):
@@ -138,6 +163,7 @@ class FrameAssembler:
             entry = self._pending.get(self._next)
             if entry is not None and entry[4] is not None:
                 del self._pending[self._next]
+                self._bytes -= sum(len(d) for d in entry[3].values())
                 frame = Frame(self._next, entry[1], entry[2], b"".join(entry[3][i] for i in range(entry[0])))
                 self._next = (self._next + 1) & 0xFFFFFFFF
                 if frame.key:
@@ -172,7 +198,9 @@ class FrameAssembler:
         is target, the sync lost (a key frame at target restores it at once)."""
         span = _ahead(target, self._next)
         before = [n for n in self._pending if _ahead(n, self._next) < span]
-        whole = sum(self._pending.pop(n)[4] is not None for n in before)
+        dropped = [self._pending.pop(n) for n in before]
+        self._bytes -= sum(len(d) for entry in dropped for d in entry[3].values())
+        whole = sum(entry[4] is not None for entry in dropped)
         self.given_up += span - whole
         self.skipped += whole
         self._next = target
@@ -215,6 +243,7 @@ class LinkReceiver:
         self._fresh = True  # a loss of sync not yet asked about
         self._base = None  # the first frame's capture time: this session's zero
         self._said = False
+        self._behind = False  # frames are being dropped for a decoder that is behind (said once each time)
         self.broken = None
         if media is not None:
             media.register(use, self)
@@ -377,6 +406,18 @@ class LinkReceiver:
                 self._early.append(buffer)
                 return
             source = self._source
+        if source.get_property("current-level-bytes") > DECODE_BEHIND_BYTES:
+            # The decoder does not keep up (the source's queue has no limit of its own): what is
+            # queued is old already. Dropped, not pushed; the next one decoded is a key frame, so no
+            # picture is built on the frames that are gone, and one is asked for (at most as often
+            # as ASK_MIN allows).
+            self.assembler.lose_sync()
+            self.request_key_frame()
+            if not self._behind:
+                self._behind = True
+                log("camera: the decoder is behind: frames dropped until a key frame")
+            return
+        self._behind = False
         if source.emit("push-buffer", buffer) != Gst.FlowReturn.OK and not self._closed and not self._said:
             self._said = True
             log("camera: the decoder takes nothing more")
@@ -429,6 +470,13 @@ class Media:
     @property
     def serving(self):
         return self._server is not None
+
+    def alive(self):
+        """Whether the feature is still served: the thread that reads plus-one-link's events
+        (plusone_link._Events) returns, without a word, when the daemon's socket dies (plus-one-link
+        restarted): nothing is served any more, and the Media is to be made again."""
+        thread = getattr(self._server, "thread", None)
+        return thread is not None and thread.is_alive()
 
     def register(self, use, session):
         with self._lock:

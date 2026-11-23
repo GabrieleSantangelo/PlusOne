@@ -35,6 +35,9 @@ JUMP = 50  # a number this far ahead or behind starts a new numbering
 EARLY = 25  # packets kept for the decoder that is not built yet (the channel may beat the app's answer)
 READ_TICK = 0.01  # seconds the reader waits for a message while packets are held (PacketOrderer.tick)
 IDLE_TICK = 0.2  # ... and otherwise, before it looks whether it is wanted still
+# The source's queue is bounded: a decoder that is stuck (or a pipeline that does not pull) must not
+# make a queue that grows for ever. Past it the oldest packets are dropped (a gap in the sound).
+QUEUE_MAX = 50  # packets (1 s of 20 ms): far more than the sound ever waits
 SETTLE = 0.02  # seconds at most that a gap waits for the packets before it to leave the source's queue
 
 
@@ -183,7 +186,7 @@ class MicReceiver:
         if type(frame_ms) is not int or not 2 <= frame_ms <= 60:
             raise ValueError(f"the app sends frames of {frame_ms!r} ms")
         pipeline = Gst.parse_launch(f"appsrc name=packets is-live=true format=time do-timestamp=false block=false "
-                                    f"caps={CAPS} ! {DECODER} ! {self.tail}")
+                                    f"max-bytes=0 max-buffers={QUEUE_MAX} leaky-type=downstream caps={CAPS} ! {DECODER} ! {self.tail}")
         source = pipeline.get_by_name("packets")
         pipeline.set_state(Gst.State.PLAYING)
         try:

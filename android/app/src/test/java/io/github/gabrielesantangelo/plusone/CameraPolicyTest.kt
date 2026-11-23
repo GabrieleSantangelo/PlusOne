@@ -183,4 +183,18 @@ class CameraPolicyTest {
         assertEquals(5_000_000, CameraCodecs.target(CameraCodecs.H264, 5_000_000))
         assertEquals(1_500_000, CameraCodecs.target(CameraCodecs.HEVC, 2_500_000))
     }
+
+    @Test
+    fun aFeatureIsAdvertisedAtTwoOnlyWithItsEncoder() {
+        val all = setOf("video/avc", "video/hevc", "audio/opus", "audio/mp4a-latm")
+        assertEquals(2, LinkEncoders.version("camera", all))
+        assertEquals(2, LinkEncoders.version("microphone", all))
+        assertEquals(2, LinkEncoders.version("camera", setOf("video/avc")))
+        assertEquals(2, LinkEncoders.version("camera", setOf("video/hevc")))  // either one
+        assertEquals(1, LinkEncoders.version("camera", setOf("audio/opus", "video/x-vnd.on2.vp8")))
+        assertEquals(1, LinkEncoders.version("microphone", setOf("video/avc", "audio/mp4a-latm")))  // no Opus encoder
+        assertEquals(1, LinkEncoders.version("camera", emptySet()))  // the list is not known: WebRTC
+        assertEquals(1, LinkEncoders.version("microphone", emptySet()))
+        assertEquals(1, LinkEncoders.version("speakers", all))  // the others stay at 1
+    }
 }

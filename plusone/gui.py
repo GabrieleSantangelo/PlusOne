@@ -24,8 +24,9 @@ FACING_LIST = ["front", "back"]
 NOISE_LIST = ["off", "light", "neural"]  # devices.NOISE
 
 
-def device_status(kind, state, users=()):
-    """What the window says under the camera's, the microphone's or the speakers' switch."""
+def device_status(kind, state, users=(), old_module=False):
+    """What the window says under the camera's, the microphone's or the speakers' switch. old_module:
+    the webcam's module is older than 0.15, and cannot make a device."""
     if kind == "speakers":
         return {
             "setup": _("Needs PipeWire's pactl and pw-link, and python3-cryptography"),
@@ -38,6 +39,8 @@ def device_status(kind, state, users=()):
             "tablet-unpaired": _("The tablet no longer knows this PC: pair it again"),
             "tablet-version": _("Plus One on the tablet and on this PC are different versions: update them"),
         }.get(state, "")
+    if state == "setup" and old_module and kind == "camera":
+        return _("The webcam needs v4l2loopback 0.15 or newer")
     if state == "setup":
         return (_("Needs the v4l2loopback module: see the README") if kind == "camera"
                 else _("Needs PipeWire's pactl and pw-link"))
@@ -455,7 +458,7 @@ class Window(Adw.ApplicationWindow):
             with row.handler_block(row.handler):
                 row.set_active(getattr(self.settings, kind))
             device = getattr(self.app.devices, kind)
-            row.set_subtitle(device_status(kind, device.state, device.users))
+            row.set_subtitle(device_status(kind, device.state, device.users, getattr(device, "module_old", False)))
             self._mark(kind, getattr(self.settings, kind), device.state == "in use")
         self._mark("screen", self.controller.running, state == State.STREAMING)
         text = self._status(tablet)

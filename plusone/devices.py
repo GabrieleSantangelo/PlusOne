@@ -43,6 +43,8 @@ FPS = 30
 AGAIN_AFTER_EVENT = 500  # ms: a stream's pause, play or link, looked at again (AudioDevice._look_again)
 RETRY = 3          # seconds between attempts to reach the tablet while wanted
 REFUSED_RETRY = 10  # seconds, after the app said no (the user may change their mind there)
+UP_RETRY = 5        # seconds before the webcam's device is made again, after it could not be
+UP_TRIES = 5        # times it is made again at most, until the tablet answers anew or the switch is turned on again
 IN_USE_AFTER = 0.2  # seconds a program holds the device before the tablet is asked
 IDLE_AFTER = 3      # seconds without one before the tablet stops
 SILENT_FOR = 5      # seconds of a session without a packet before it is made again
@@ -316,10 +318,15 @@ class Feed:
         self._unwanted = threading.Event()  # its opposite, to wait on
         self._link = None
         self._thread = None
+        # The app id of the tablet that refused a session over the link as "unavailable" (it advertises the
+        # feature and cannot serve it: no encoder, say): this feed's next sessions go over WebRTC, until the
+        # tablet in use is another or the feed is started again.
+        self._webrtc_for = None
 
     def start(self):
         if self._wanted.is_set():
             return
+        self._webrtc_for = None
         self._unwanted.clear()
         self._wanted.set()
         self._thread = threading.Thread(target=self._run, name=f"plusone-{self.request['type']}", daemon=True)
@@ -347,8 +354,11 @@ class Feed:
         """One session with the tablet in use, until it ends: seconds to
         wait before the next, or None."""
         tablet = receiver = None
+        over_link = False  # this session is asked for over the link
         try:
             where = self.where()
+            if self._webrtc_for is not None and (not where or where[1] != self._webrtc_for):
+                self._webrtc_for = None  # another tablet: it may serve the link
             # Over the link (plus-one-link) when it runs and the app serves
             # this there (by cable too, with no address); else the link of before.
             tablet = self._link = channels.connect(where[1], kind) if where else None
@@ -386,6 +396,11 @@ class Feed:
             self._hold(kind, tablet, receiver)
             return None
         except link.Refused as e:
+            if over_link and str(e) == "unavailable" and where:
+                # Not "another app has it": this tablet cannot do it over the link. WebRTC, which every
+                # tablet has, from the next session.
+                self._webrtc_for = where[1]
+                log(f"{kind}: the tablet cannot serve it over the link: over WebRTC from now on")
             log(f"{kind}: the tablet said no ({e})")
             self.on_problem(str(e))
             # Turned off or not allowed there: the user has to act; else soon.
@@ -415,7 +430,7 @@ class Feed:
     def _by_link(self, tablet):
         """The session over the link if this one goes that way, else None (WebRTC,
         also when the link's media channel cannot be served)."""
-        if self.by_link is None or not over_link(tablet, self.request["type"]):
+        if self.by_link is None or self._webrtc_for is not None or not over_link(tablet, self.request["type"]):
             return None
         try:
             return self.by_link(self.request["use"])
@@ -717,6 +732,9 @@ class Camera(Device):
         self._dynamic = False  # made through the control node (else the module's options made them)
         self._down_pending = False  # the tablet is gone, and the device stays until no program reads it
         self._orphans = {}  # path -> Opened: devices that could not be removed yet, a program has them open
+        self.module_old = False  # v4l2loopback is older than 0.15: no device can be made (the window says so)
+        self._tries = 0  # times the device was made again after a failure (_retry_later)
+        self._retry_timer = None
 
     def enable(self):
         self._on = True
@@ -778,11 +796,22 @@ class Camera(Device):
             self.frames = [writer.get_by_name("frames") for writer in self.writers]
             self._black()  # at once: a device with nothing written is not listed
             self._pace(False)
+        except loopback.Unsupported:
+            # Debian's and Ubuntu's dkms module (0.12.x) has other control ioctls and no config struct, and
+            # the package's options make no device (devices=0): nothing to write to. No retry: it stays so.
+            said_once("camera: this v4l2loopback is older than 0.15: no webcam device can be made")
+            self._teardown()
+            self.module_old = True
+            self._set_state("setup")
+            return
         except (GLib.Error, OSError, RuntimeError) as e:
             log("camera: not on:", getattr(e, "message", None) or str(e))
             self._teardown()
             self._set_state("setup")
+            self._retry_later()
             return
+        self.module_old = False
+        self._tries = 0
         self._set_state("ready")
         log("camera: on, as", ", ".join(paths))
         self._opened(None)  # a program that had it open already
@@ -800,6 +829,8 @@ class Camera(Device):
             try:
                 self.loopback.remove(number)
                 log(f"camera: {path}, left by a Plus One before, removed")
+            except loopback.Unsupported:
+                return self._static_device()
             except OSError as e:
                 if e.errno == errno.EBUSY:
                     self._unwatch(path)
@@ -810,12 +841,26 @@ class Camera(Device):
             for extra in kept[1:]:
                 self._remove_when_free(extra, loopback.number_of(extra))
             return kept[:1]
-        number = self.loopback.add(CAMERA_LABEL)
+        try:
+            number = self.loopback.add(CAMERA_LABEL)
+        except loopback.Unsupported:
+            return self._static_device()
         path = f"/dev/video{number}"
         if not loopback.wait_for_node(path):
             self._remove([path])
             raise OSError(f"{path} did not come")
         return [path]
+
+    def _static_device(self):
+        """The module is too old to make devices (loopback.Unsupported): the one its options made, if
+        there is one (packaging/debian/postinst writes devices=1 for such a module), and only that one,
+        never two. None: Unsupported again."""
+        found = camera_devices()
+        if not found:
+            raise loopback.Unsupported(errno.ENOTTY, "v4l2loopback is older than 0.15")
+        said_once("camera: this v4l2loopback is older than 0.15: the device its options made is used")
+        self._dynamic = False  # not ours to remove
+        return found[:1]
 
     def _write(self, buffer):
         for frames in self.frames:
@@ -844,12 +889,38 @@ class Camera(Device):
 
     def disable(self):
         self._on = False
+        self._tries = 0
+        self.module_old = False
         self._teardown()
         self.restart_when_idle = False
         self._set_state("off")
 
+    def _to_be_up(self):
+        """Whether the device is wanted now and not there: the switch is on, the tablet answers (else
+        presence_changed makes it when it does), and nothing is up."""
+        return bool(self._on and self._present() and not self.writers)
+
+    def _may_retry(self):
+        """Whether the device is to be made again after it could not be: it is wanted, and not too many times."""
+        return self._to_be_up() and self._tries < UP_TRIES
+
+    def _retry_later(self):
+        """_up failed (the control node or udev was slow, a transient error): again in UP_RETRY seconds."""
+        if self._retry_timer is None and self._may_retry():
+            self._tries += 1
+            log(f"camera: the device is made again in {UP_RETRY} s ({self._tries} of {UP_TRIES})")
+            self._retry_timer = GLib.timeout_add_seconds(UP_RETRY, once(self._retry))
+
+    def _retry(self):
+        self._retry_timer = None
+        if self._to_be_up():  # (the tablet may have gone, or the switch been turned off, meanwhile)
+            self.enable()
+
     def _teardown(self):
         """The writers closed and the device removed (once no program has it open)."""
+        if self._retry_timer is not None:
+            GLib.source_remove(self._retry_timer)
+            self._retry_timer = None
         self.stop_feed()
         self._chain = self._link_session = None
         self._last = None
@@ -879,6 +950,7 @@ class Camera(Device):
         if present:
             self._down_pending = False  # it stayed, a program was reading it: nothing to make again
             if not self.writers:
+                self._tries = 0
                 self.enable()
         elif self.writers:
             if self._reading():
@@ -978,6 +1050,11 @@ class Camera(Device):
         WebRTC's are. The channel it opens is served for as long as the camera is on."""
         if not self.feed:
             raise RuntimeError("the camera is off")  # stopped meanwhile: no channels served again
+        if self._media is not None and not self._media.alive():
+            # plus-one-link restarted: its events' thread returned, and nothing is served any more.
+            log("camera: the link's media service ended: made again")
+            self._media.close()
+            self._media = None
         if self._media is None:
             media = camlink.Media()
             media.start()
@@ -1046,8 +1123,9 @@ class Camera(Device):
         """A key frame from the tablet: over the link, its session asks on the control
         channel; with WebRTC, upstream from the chain's sink, as the depayloader
         does after a loss (webrtcbin sends the PLI)."""
-        if self._link_session is not None:
-            self._link_session.request_key_frame()
+        session = self._link_session  # (another thread sets it to None when the session ends)
+        if session is not None:
+            session.request_key_frame()
             return
         pad = self._chain.get_static_pad("sink") if self._chain else None
         if pad is not None:
@@ -1263,7 +1341,9 @@ class AudioDevice(Device):
                 counted(self.links, sign, link)
                 if self._leave_pending and not self.links:
                     self._leave()  # the last program let go of it
-                    return
+                    if self.module is None:
+                        return  # the node is gone, and its watch with it
+                    # Else it stayed (the tablet answers again): the watch goes on.
                 self._look_again()
         stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._line, watch)
 
@@ -1378,6 +1458,10 @@ class Microphone(AudioDevice):
         put in order and decoded into the chain WebRTC's are."""
         if not self.feed:
             raise RuntimeError("the microphone is off")  # stopped meanwhile: no channels served again
+        if self._media is not None and not self._media.alive():
+            log("microphone: the link's media service ended: made again")  # (plus-one-link restarted)
+            self._media.close()
+            self._media = None
         if self._media is None:
             media = camlink.Media(miclink.FEATURE)
             media.start()

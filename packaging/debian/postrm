@@ -14,6 +14,15 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         chmod 600 /dev/uhid 2>/dev/null || true
         setfacl -b /dev/uhid 2>/dev/null || true
     fi
+    # The static webcam option the postinst wrote for a module older than 0.15 (docs/PRESENCE.md): only
+    # when it is exactly that text, never a file the user changed.
+    conf=/etc/modprobe.d/plus-one-camera.conf
+    text='# Written by the plus-one package for a v4l2loopback older than 0.15, which cannot make devices
+# while it runs: the one webcam is made when the module loads. Removed when that module is newer.
+options v4l2loopback devices=1 exclusive_caps=1 card_label="Plus One tablet camera"'
+    if [ -f "$conf" ] && [ "$(cat "$conf" 2>/dev/null)" = "$text" ]; then
+        rm -f "$conf" 2>/dev/null || true
+    fi
     # Likewise the webcam module's control node, which the rule had given the user.
     udevadm trigger --action=change --subsystem-match=misc --sysname-match=v4l2loopback 2>/dev/null || true
     if [ -e /dev/v4l2loopback ]; then

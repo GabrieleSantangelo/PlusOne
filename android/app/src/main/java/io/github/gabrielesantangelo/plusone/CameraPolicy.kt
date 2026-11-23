@@ -144,3 +144,29 @@ object CameraCodecs {
         null
     }
 }
+
+/** What this tablet can encode for the link's own transports (CameraLinkCapture, MicLinkCapture): a
+ * feature is advertised at version 2 only if its encoder is there. Without it the PC would ask for the
+ * link, be refused "unavailable" each time, and never get the device; at 1 it asks over WebRTC, which
+ * every tablet has (plusone/devices.py: over_link). */
+object LinkEncoders {
+    const val AVC = "video/avc"
+    const val HEVC = "video/hevc"
+    const val OPUS = "audio/opus"
+
+    /** The version of the feature type (CaptureHandler's "camera" and "microphone"): 2 if the encoders
+     * it needs are in encoders (the mime types of all the tablet's encoders), else 1. */
+    fun version(type: String, encoders: Set<String>): Int = when (type) {
+        "camera" -> if (AVC in encoders || HEVC in encoders) 2 else 1
+        "microphone" -> if (OPUS in encoders) 2 else 1
+        else -> 1
+    }
+
+    /** The mime types of every encoder the tablet has, lower case; none if it cannot be listed. */
+    fun installed(): Set<String> = try {
+        android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { it.isEncoder }.flatMap { it.supportedTypes.toList() }.map { it.lowercase() }.toSet()
+    } catch (e: Exception) {
+        emptySet()
+    }
+}

@@ -112,6 +112,29 @@ package's udev rule is missing (old package?)`. With no device at all, the
 window says the module is not there (`setup`), or that it is loaded with other
 settings and applies after a restart (`reload`). No command is ever shown.
 
+A module older than 0.15 (Debian's and Ubuntu's `v4l2loopback-dkms` is 0.12.x) has other
+control ioctl numbers and no config struct: `CTL_ADD` fails with `ENOTTY` or `EINVAL`
+(`loopback.Unsupported`). `postinst` then writes `/etc/modprobe.d/plus-one-camera.conf`
+(the same name as the package's, so it replaces it): `options v4l2loopback devices=1
+exclusive_caps=1 card_label="Plus One tablet camera"`, the single static device, which the
+app writes to as in the fallback below (never two). The file is written only when
+`modinfo -F version v4l2loopback` says a version below 0.15, and taken away again (only if it is
+exactly what `postinst` wrote) when the module is 0.15 or newer or not there; `postrm` takes it
+away on remove and purge. Without such a device the window says
+`The webcam needs v4l2loopback 0.15 or newer` (`setup`), and the log says it once.
+
+## Security note
+
+The udev rule gives the logged-in user the control node `/dev/v4l2loopback`, an ioctl surface of
+an out-of-tree kernel module. That is accepted: it is what lets the app make and remove the
+webcam without privilege.
+
+## Power note
+
+The ack runs every 4 s (`ACK_EVERY`) while any switch is on and the tablet answers: a small
+packet each way. The interval may be lengthened while no program uses a device; that is not done
+yet.
+
 ## Known limits
 
 - With `exclusive_caps` the device says it is a camera only once something

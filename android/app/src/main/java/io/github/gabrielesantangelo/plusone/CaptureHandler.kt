@@ -23,8 +23,12 @@ class CaptureHandler(private val service: CompanionService) : Handler {
 
     private val asked = ConcurrentHashMap<String, Long>()  // kind -> when the user was
 
-    /** The camera and the microphone at 2: over the link's core, besides WebRTC (the PC's choice, per request). */
-    override fun linkVersion(type: String) = if (type == "camera" || type == "microphone") 2 else 1
+    /** The camera and the microphone at 2: over the link's core, besides WebRTC (the PC's choice, per
+     * request), if this tablet has the encoders for it (an Opus one, an AVC or HEVC one: LinkEncoders);
+     * else at 1, and the PC uses WebRTC. Looked up once. */
+    private val encoders by lazy { LinkEncoders.installed() }
+
+    override fun linkVersion(type: String) = LinkEncoders.version(type, encoders)
 
     override fun handle(link: Link, request: JSONObject, size: Long): Boolean {
         val kind = request.optString("type")
@@ -140,7 +144,7 @@ class CaptureHandler(private val service: CompanionService) : Handler {
             val started = try {
                 capture.start(openMedia(link, use, "mic-media", "realtime")
                     ?: throw java.io.IOException("the media channel did not open"))
-            } catch (e: Exception) {  // no Opus encoder, no microphone, no channel: the PC uses WebRTC
+            } catch (e: Exception) {  // no microphone, no channel, the encoder refused: "unavailable" (the PC's next sessions use WebRTC)
                 Log.w(CompanionService.TAG, "$kind not available: $e")
                 link.refuse("unavailable")
                 return false

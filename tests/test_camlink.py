@@ -193,6 +193,76 @@ def test_a_new_channel_starts_the_numbering_again():
     assert assembler.pieces == 2 and assembler.given_up == 0  # the counters go on
 
 
+def test_a_piece_with_a_hostile_count_or_size_is_malformed_and_changes_nothing():
+    assembler = FrameAssembler()
+    assembler.push(whole(0, key=True), 0.0)
+    assert assembler.push(piece(1, 0, camlink.MAX_COUNT + 1), 0.0) == []
+    assert assembler.malformed == 1 and not assembler._pending and assembler._bytes == 0
+    assert assembler.push(piece(1, 0, 1, b"x" * (camlink.MAX_DATAGRAM + 1)), 0.0) == []
+    assert assembler.malformed == 2 and not assembler._pending
+    # The limits themselves are fine.
+    assert numbers(assembler.push(piece(1, 0, 1, b"x" * camlink.MAX_DATAGRAM), 0.0)) == [1]
+    assert assembler.push(piece(2, 0, camlink.MAX_COUNT), 0.0) == [] and assembler.malformed == 2
+    assert assembler.pieces == 3  # frame 0's, 1's and 2's first
+
+
+def test_a_number_far_ahead_is_malformed_not_a_new_numbering():
+    assembler = FrameAssembler()
+    assembler.push(whole(0, key=True), 0.0)
+    assert assembler.push(whole(1 + camlink.MAX_AHEAD + 1), 0.0) == []
+    assert assembler.malformed == 1 and assembler.given_up == 0 and assembler.synced
+    assert not assembler.needs_keyframe and not assembler._pending
+    assert numbers(assembler.push(whole(1), 0.0)) == [1]  # the numbering did not move
+    # The same at the first piece's own number: that one is the numbering's start, whatever it is.
+    fresh = FrameAssembler()
+    assert numbers(fresh.push(whole(5_000_000, key=True), 0.0)) == [5_000_000]
+    # And at the limit it is a number that is given up to, as the link's own jumps are.
+    assert assembler.push(whole(1 + camlink.MAX_AHEAD), 0.0) == [] and assembler.malformed == 1
+    assert assembler.needs_keyframe
+
+
+def test_what_is_held_is_bounded_in_bytes(monkeypatch):
+    monkeypatch.setattr(camlink, "MAX_BYTES", 10_000)
+    assembler = FrameAssembler()
+    assembler.push(whole(0, key=True), 0.0)
+    assembler.push(piece(1, 0, 2, b"x" * 1000), 0.0)  # 1 never completes
+    for index in range(7):
+        assembler.push(piece(2, index, 100, b"y" * 1000), 0.0)  # and 2 is a big frame that fills slowly
+    assert assembler._bytes == 8000 and assembler.given_up == 0
+    assembler.push(piece(2, 7, 100, b"y" * 1000), 0.0)
+    assembler.push(piece(2, 8, 100, b"y" * 1000), 0.0)
+    assembler.push(piece(2, 9, 100, b"y" * 1000), 0.0)
+    assert assembler._bytes == 10_000  # not over: kept
+    assembler.push(piece(2, 10, 100, b"y" * 1000), 0.0)
+    # Over: the oldest incomplete frames are given up (1 and 2), a key frame is wanted.
+    assert assembler._bytes == 0 and not assembler._pending
+    assert assembler.given_up == 2 and assembler.needs_keyframe and not assembler.synced
+    assert numbers(assembler.push(whole(3, key=True), 0.0)) == [3]
+
+
+def test_the_bytes_held_are_counted_down_as_frames_leave():
+    assembler = FrameAssembler()
+    assembler.push(whole(0, b"a" * 100, key=True), 0.0)
+    assembler.push(piece(2, 0, 1, b"b" * 50), 0.0)
+    assert assembler._bytes == 50  # 2 waits for 1
+    assembler.push(piece(1, 0, 2, b"c" * 10), 0.0)
+    assert assembler._bytes == 60
+    assembler.push(piece(1, 1, 2, b"c" * 10), 0.0)
+    assert assembler._bytes == 0 and assembler.frames == 3
+    assembler.reset()
+    assert assembler._bytes == 0
+
+
+def test_lose_sync_wants_a_key_frame():
+    assembler = FrameAssembler()
+    assembler.push(whole(0, key=True), 0.0)
+    assert assembler.synced and not assembler.needs_keyframe
+    assembler.lose_sync()
+    assert not assembler.synced and assembler.needs_keyframe
+    assert assembler.push(whole(1), 0.0) == [] and assembler.skipped == 1
+    assert numbers(assembler.push(whole(2, key=True), 0.0)) == [2] and not assembler.needs_keyframe
+
+
 # The receiver, with a fake channel.
 
 class FakeChannel:
@@ -308,6 +378,30 @@ def test_the_media_gives_a_channel_to_the_session_of_its_use_and_closes_others()
     late = FakeChannel([])
     media._incoming(late)  # the session is gone
     assert late.closed
+
+
+def test_the_media_is_alive_while_the_thread_that_serves_it_runs(monkeypatch):
+    stop = threading.Event()
+
+    class Link:
+        def serve(self, feature, handler):
+            # As plusone_link._Events: a thread reads the daemon's events, and returns when its socket dies.
+            thread = threading.Thread(target=stop.wait, daemon=True)
+            thread.start()
+            return types.SimpleNamespace(thread=thread, close=stop.set)
+
+        def close(self):
+            pass
+    monkeypatch.setattr(camlink, "plusone_link", types.SimpleNamespace(Link=Link))
+    media = camlink.Media()
+    assert not media.alive()  # not started
+    media.start()
+    assert media.alive()
+    stop.set()  # plus-one-link restarted: the thread returned, nothing said
+    media._server.thread.join(5)
+    assert media.serving and not media.alive()
+    media.close()
+    assert not media.alive()
 
 
 # Real GStreamer: an encoded stream cut as the tablet cuts it.
@@ -630,3 +724,65 @@ def test_an_hevc_stream_is_decoded_and_turned_by_the_chain_this_pc_has(monkeypat
             assert receiver.asked == 0 and receiver.codec == "hevc"
         finally:
             receiver.close()
+
+
+# A decoder that is behind.
+
+class LevelSource:
+    """What the receiver pushes into, with a level of its own."""
+
+    def __init__(self, level=0):
+        self.level, self.pushed = level, []
+
+    def get_property(self, name):
+        assert name == "current-level-bytes"
+        return self.level
+
+    def emit(self, signal, buffer):
+        self.pushed.append(buffer.pts)
+        return Gst.FlowReturn.OK
+
+
+def test_a_decoder_that_is_behind_gets_no_more_frames_until_a_key_frame(monkeypatch):
+    said = []
+    monkeypatch.setattr(camlink, "log", said.append)
+    receiver = receiver_with("fakesink")
+    now = [100.0]
+    receiver._clock = lambda: now[0]
+    source = receiver._source = LevelSource()
+    try:
+        receiver._piece(whole(0, key=True, captured=0))
+        receiver._piece(whole(1, captured=1000))
+        assert source.pushed == [0, 1000]
+        source.level = camlink.DECODE_BEHIND_BYTES + 1  # the decoder is not keeping up
+        receiver._piece(whole(2, captured=2000))
+        assert source.pushed == [0, 1000]  # dropped, not pushed
+        assert not receiver.assembler.synced and receiver.assembler.needs_keyframe
+        assert receiver.asked == 1 and wait_for(lambda: receiver._tablet.sent == [{"type": "keyframe"}])
+        now[0] += 0.01
+        receiver._piece(whole(3, captured=3000))  # a frame that is no key frame: not decoded either
+        receiver._piece(whole(4, captured=4000))
+        assert source.pushed == [0, 1000] and receiver.asked == 1  # (asking is rate limited)
+        assert said == ["camera: the decoder is behind: frames dropped until a key frame"]  # once
+        # The decoder caught up and the key frame comes: decoding goes on.
+        source.level = 0
+        now[0] += 1
+        receiver._piece(whole(5, key=True, captured=5000))
+        receiver._piece(whole(6, captured=6000))
+        assert source.pushed == [0, 1000, 5000, 6000] and receiver.assembler.synced
+        # A later episode is said again.
+        source.level = camlink.DECODE_BEHIND_BYTES + 1
+        receiver._piece(whole(7, captured=7000))
+        assert len(said) == 2
+    finally:
+        receiver.close()
+
+
+def test_a_level_at_the_limit_is_still_decoded():
+    receiver = receiver_with("fakesink")
+    source = receiver._source = LevelSource(camlink.DECODE_BEHIND_BYTES)
+    try:
+        receiver._piece(whole(0, key=True, captured=0))
+        assert source.pushed == [0]
+    finally:
+        receiver.close()
