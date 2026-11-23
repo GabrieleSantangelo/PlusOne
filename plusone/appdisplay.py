@@ -31,18 +31,28 @@ try:
 except ImportError:  # a Plus One without the link (docs/LINK.md): the link of before only
     plusone_link = None
 
-VIDEO, KEYFRAME, PING, PONG, STATS, INPUT = 1, 2, 3, 4, 5, 6
+VIDEO, KEYFRAME, PING, PONG, STATS, INPUT, ROI, ROI_ACK = 1, 2, 3, 4, 5, 6, 7, 8
+# A mirror zoomed into: ROI (tablet -> PC) is the part of the monitor it wants (x, y, width, height as fractions of
+# the monitor, ROI_SCALE for 1); ROI_ACK (PC -> tablet) says from which frame the pictures are of that part (what
+# the PC really cut).
+ROI_SCALE = 16384  # 1.0 of the monitor, in the signed 16 bits of the packets (a part may begin above it)
+ROI_FORMAT = struct.Struct("!Bhhhh")
+ROI_ACK_FORMAT = struct.Struct("!BIhhhh")
+ROI_ACKS = 5  # an ack goes with this many frames in a row: a datagram may be lost, the app takes the first
+ROI_MIN = 1 / 8  # the smallest part of the monitor's width that is cut (the tablet zooms to 6 times)
 MIRROR_FPS = 30  # the PC's screen to look at: no more than this a second (power, and the Wi-Fi)
-MIRROR_MAX = 3840  # the longest side of its picture, in pixels: the monitor's own up to this (the tablet zooms into it)
+MIRROR_MAX = 2560  # the longest side of its pictures, in pixels (zoomed into, the same size shows a smaller part)
 MIRROR_KBPS = 8000  # the presets' bitrate for 1920x1200 is at most this for a screen that mostly stands still
 
 
-def mirror_size(logical, most=MIRROR_MAX):
-    """The monitor's picture as it is sent: its own proportions, never larger than it is, at most `most` on its
-    longest side, both sides even."""
-    width, height = logical
-    shrink = min(1.0, most / max(width, height))
-    return max(2, round(width * shrink / 2) * 2), max(2, round(height * shrink / 2) * 2)
+def mirror_frame(tablet, most=MIRROR_MAX):
+    """The size of a mirror's pictures: the tablet's own proportions (the monitor is shown in them, with borders
+    where it is not as tall, or zoomed into), `most` on the longest side, both sides even."""
+    width, height = max(tablet), min(tablet)
+    shrink = most / width
+    return round(width * shrink / 2) * 2, max(2, round(height * shrink / 2) * 2)
+
+
 VIDEO_HEADER = struct.Struct("!BBIHHq")  # kind, flags, frame, index, count, captured
 # H.264 per packet: with the header, nonce and tag, one Ethernet frame.
 PAYLOAD = 1472 - VIDEO_HEADER.size - NONCE.size - TAG
@@ -177,6 +187,18 @@ def bitrate_for(bitrate, size):
     return int(bitrate * max(1.0, size[0] * size[1] / REFERENCE))
 
 
+class Viewport:
+    """The part of the monitor the tablet shows now, as fractions of it: the whole (a mirror not zoomed into), or
+    what the PC cut (AppStreamer, from its own cut: the tablet's touch and pen are told in that picture)."""
+
+    def __init__(self):
+        self.x = self.y = 0.0
+        self.w = self.h = 1.0
+
+    def set(self, x, y, w, h):
+        self.x, self.y, self.w, self.h = x, y, w, h
+
+
 class Gesture:
     """What the fingers do, from the first one down to the last one up."""
 
@@ -226,9 +248,10 @@ class Input:
     - three swiped: up the overview, down out of it, sideways another
       workspace."""
 
-    def __init__(self, monitor, size, make_pen, clock=time.monotonic, scale=None):
+    def __init__(self, monitor, size, make_pen, clock=time.monotonic, scale=None, view=None):
         self.monitor, self.size, self.make_pen, self.clock = monitor, size, make_pen, clock
         self.scale = scale or scale_for(size)  # the monitor's pixels per desktop pixel
+        self.view = view  # of a mirror: the part of the monitor the tablet shows (Viewport)
         self.pen = None       # the pen's device once made (prepare()); False: none to be had
         self.pen_last = None  # the last report, while the pen is in range
         # The pen made on a thread of its own, closed on the listening one:
@@ -249,7 +272,11 @@ class Input:
             fingers = {}
             for _ in range(count):
                 finger, x, y = FINGER.unpack_from(body, at)
-                fingers[finger] = (x / TOUCH_MAX * self.size[0], y / TOUCH_MAX * self.size[1])
+                fx, fy = x / TOUCH_MAX, y / TOUCH_MAX
+                if self.view is not None:  # in the picture of a part of the monitor (the border is not the monitor)
+                    fx = min(1.0, max(0.0, self.view.x + fx * self.view.w))
+                    fy = min(1.0, max(0.0, self.view.y + fy * self.view.h))
+                fingers[finger] = (fx * self.size[0], fy * self.size[1])
                 at += FINGER.size
             samples = body[at]
             at += 1
@@ -946,9 +973,13 @@ class LinkPackets:
 
 class AppStreamer:
     """The virtual monitor (or a test pattern), encoded, to the app."""
+    mirror = False  # (see __init__; the zoom's state with it)
+    _frame_aspect, _shape = 1.6, 1.0
+    _roi_want = _roi_pts = _roi_acking = _roi_cut = None
+    _roi_left = 0
 
     def __init__(self, source, channel, width, height, fps, bitrate, encoder, on_stats=None, input=None, codec="h264",
-                 on_visible=None, preview=False, on_error=None, mirror=False):
+                 on_visible=None, preview=False, on_error=None, mirror=False, view=None, monitor_size=None):
         """input: an Input for the fingers and the pen, or None. mirror: the stream is a real monitor's (its
         size is its own, not ours): scaled to width x height, with borders where the proportions differ.
         on_visible(shown): from the listening thread, when the app starts or
@@ -959,6 +990,10 @@ class AppStreamer:
         self.on_visible = on_visible or (lambda shown: None)
         self.on_error = on_error or (lambda message: None)
         self.input = input
+        self.view = view if view is not None else Viewport()
+        self.mirror = mirror
+        self._roi_want = self._roi_pts = self._roi_acking = self._roi_cut = None  # asked for; its first frame; acked
+        self._roi_left = 0
         self.shown = True
         # seat.py: closed, the app's input reaches nothing (and what touches
         # is let go); inactive, nothing is captured either.
@@ -978,8 +1013,10 @@ class AppStreamer:
                           "videoscale ! video/x-raw,width=960,height=600 ! videoconvert ! "
                           "autovideosink sync=false preview.")
         elif mirror:
+            # The part of the monitor the tablet shows (videobox, set by set_roi: a border where the part goes beyond
+            # the monitor) at the pictures' fixed size: zoomed in, the tablet gets the detail with no more to send.
             video = (f"pipewiresrc path={source} do-timestamp=true always-copy=false keepalive-time=100 ! "
-                     f"video/x-raw,max-framerate={fps}/1 ! videoconvert ! videoscale add-borders=true ! "
+                     f"video/x-raw,max-framerate={fps}/1 ! videobox name=crop ! videoconvert ! videoscale ! "
                      f"video/x-raw,format={media.CAPTURE_FORMAT},width={width},height={height},"
                      f"pixel-aspect-ratio=1/1")
         else:
@@ -1003,6 +1040,13 @@ class AppStreamer:
             f"video/x-{stream},stream-format=byte-stream,alignment=au ! "
             f"appsink name=out emit-signals=true sync=false async=false max-buffers=0")
         enc = self.enc = self.pipeline.get_by_name("enc")
+        if mirror:
+            crop = self.pipeline.get_by_name("crop")
+            crop.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self._crop_probe)
+            # Begins by the whole monitor, centred in the pictures (borders above and below where it is not as tall).
+            self._frame_aspect = width / height
+            self._shape = (monitor_size[0] / monitor_size[1]) / self._frame_aspect if monitor_size else 1.0
+            self.set_roi(0.0, 0.5 - 0.5 * self._shape, 1.0)
         media.cap_keyframes(enc, self.kbps, fps)
         self._encoder_restarts(enc.get_factory().get_name() in media.RESTARTS)
         self.keyframes = media.Keyframes(enc, on_flush=self._captured.clear)
@@ -1327,12 +1371,62 @@ class AppStreamer:
         after = self._after_key + self._others * 125 * (now - self._key_at)
         return queued > after * (1 if self._budget_kbps else TRUESIZE)
 
+    # -- a mirror zoomed into -------------------------------------------------------
+    def set_roi(self, x, y, w):
+        """The tablet wants the part of the monitor whose top left is at (x, y) and w wide (fractions of the
+        monitor; as tall as the pictures' proportions make it): cut from the next frame (the listening thread),
+        and acked from the first frame of it. Asked again for the part already cut, it is acked again (an ack
+        lost)."""
+        if not self.mirror:
+            return
+        w = min(1.0, max(ROI_MIN, w))
+        self._roi_want = (min(max(x, 0.0), 1.0 - w), min(max(y, -1.0), 2.0), w)
+
+    def _crop_probe(self, pad, info):
+        """Streaming thread, a frame about to be cut: the part asked for is set here, so that it is this frame's
+        and no earlier one's, and its time is kept (_send knows the first frame of it by that)."""
+        want, self._roi_want = self._roi_want, None
+        if want is None:
+            return Gst.PadProbeReturn.OK
+        caps = pad.get_current_caps()
+        if caps is None:
+            self._roi_want = want  # not negotiated yet: the next frame
+            return Gst.PadProbeReturn.OK
+        structure = caps.get_structure(0)
+        full_w, full_h = structure.get_value("width"), structure.get_value("height")
+        x, y, w = want
+        width = max(2, round(w * full_w / 2) * 2)
+        height = max(2, round(width / self._frame_aspect / 2) * 2)  # the pictures' proportions
+        left = min(max(0, round(x * full_w / 2) * 2), full_w - width)
+        # A part taller than the monitor is centred on it (borders above and below); else kept inside it.
+        low, high = min(0, full_h - height), max(0, full_h - height)
+        top = min(max(low, round(y * full_h / 2) * 2), high)
+        crop = pad.get_parent_element()
+        crop.set_property("left", left)
+        crop.set_property("right", full_w - left - width)
+        crop.set_property("top", top)
+        crop.set_property("bottom", full_h - top - height)
+        self._roi_pts = info.get_buffer().pts
+        self._roi_cut = (left / full_w, top / full_h, width / full_w, height / full_h)
+        return Gst.PadProbeReturn.OK
+
+    def _ack_roi(self, number):
+        """In _out, a frame of number going out: the first of a part newly cut tells the tablet (a few times)."""
+        if self._roi_acking is not None and self._roi_left > 0:
+            x, y, w, h = self._roi_acking
+            self.view.set(x, y, w, h)
+            self.channel.send(ROI_ACK_FORMAT.pack(ROI_ACK, number & 0xFFFFFFFF, round(x * ROI_SCALE),
+                                                  round(y * ROI_SCALE), round(w * ROI_SCALE), round(h * ROI_SCALE)))
+            self._roi_left -= 1
+
     def _send(self, appsink):
         """Streaming thread: one frame, out at once."""
         sample = appsink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.EOS
         buf = sample.get_buffer()
+        if self._roi_pts is not None and buf.pts >= self._roi_pts:
+            self._roi_pts, self._roi_acking, self._roi_left = None, self._roi_cut, ROI_ACKS
         data = buf.extract_dup(0, buf.get_size())
         captured = self._captured.popleft() if self._captured else time.monotonic_ns()
         self._out(data, not buf.has_flags(Gst.BufferFlags.DELTA_UNIT), captured)
@@ -1377,6 +1471,8 @@ class AppStreamer:
                 self._broken = self._key_wanted = True
                 return
         number = self._frame = self._frame + 1
+        if self.mirror:
+            self._ack_roi(number)
         if number == 1 and self.input is not None:
             # The monitor is Mutter's now (the pen is mapped onto it): the
             # pen made ahead of the first stroke, not on the listening thread.
@@ -1425,6 +1521,9 @@ class AppStreamer:
                     continue  # dropped, not queued
                 if self.input and not self.input.packet(body):
                     log("app display: a malformed input packet")
+            elif kind == ROI and len(body) == ROI_FORMAT.size:
+                _kind, x, y, w, _h = ROI_FORMAT.unpack(body)
+                self.set_roi(x / ROI_SCALE, y / ROI_SCALE, w / ROI_SCALE)
             elif kind == KEYFRAME:
                 log("app display: the app asks for a keyframe")
                 self.force_keyframe()
@@ -1636,7 +1735,8 @@ class AppDisplay:
         self.mirror = mirror
         self.mirror_control = mirror and mirror_control  # touch and pen too: the user allowed it (Settings)
         self.connector = None
-        self.logical = self.stream_size = None  # the monitor's size, and its picture's (_prepare_mirror)
+        self.view = Viewport()  # of a mirror: the part of the monitor shown (the streamer moves it)
+        self.logical = None  # the monitor's size, and its picture's (_prepare_mirror)
         if mirror:
             self.touch = self.mirror_control
             self.mode = (self.mode[0], self.mode[1], min(self.mode[2], MIRROR_FPS))
@@ -1663,7 +1763,6 @@ class AppDisplay:
         if found is None:
             raise RuntimeError("no screen to show")
         self.connector, self.logical = found
-        self.stream_size = mirror_size(self.logical)
 
     def gate(self, closed, active=True):
         """On the main loop: seat.py's say (AppStreamer.gate), now and for
@@ -1717,8 +1816,8 @@ class AppDisplay:
             request = {"type": "display", "codecs": offered}
             if self.mirror:
                 self._prepare_mirror()
-                # The picture's size (the tablet letterboxes and zooms by it) and whether touch is let through.
-                request.update(mirror=True, stream_width=self.stream_size[0], stream_height=self.stream_size[1],
+                # The monitor's size (the tablet moves and zooms by it) and whether touch is let through.
+                request.update(mirror=True, monitor_width=self.logical[0], monitor_height=self.logical[1],
                                control=self.mirror_control)
             packets.control.send(json.dumps(request).encode())
             answer = packets.control.recv(timeout=10)
@@ -1848,7 +1947,7 @@ class AppDisplay:
             f" at {float(reply.get('refresh', 0)):.0f} Hz")
         width, height, fps = self.mode
         if self.mirror:
-            width, height = self.stream_size  # the monitor's own proportions, not the tablet's
+            width, height = mirror_frame(self.tablet_size)  # the tablet's proportions: the monitor shown in them
         elif (width, height) not in sizes(self.tablet_size):
             width, height = auto_size(self.tablet_size)
         self.mode = (width, height, fps)
@@ -1915,7 +2014,8 @@ class AppDisplay:
         if self.touch and self.monitor is not None:
             monitor = self.monitor
             if self.mirror:  # in the monitor's own pixels, one for one (not a virtual monitor's HiDPI)
-                touch = Input(monitor, self.logical, lambda: pen.for_monitor(monitor, self.logical), scale=1)
+                touch = Input(monitor, self.logical, lambda: pen.PointerPen(monitor, self.logical, self.view),
+                              scale=1, view=self.view)
             else:
                 touch = Input(monitor, (width, height), lambda: pen.for_monitor(monitor, (width, height)))
         try:
@@ -1925,7 +2025,8 @@ class AppDisplay:
                                         on_stats=self._stats,
                                         input=touch, codec=self.codec,
                                         on_visible=lambda shown: GLib.idle_add(once(self.on_paused, not shown)),
-                                        preview=self.preview, mirror=self.mirror,
+                                        preview=self.preview, mirror=self.mirror, view=self.view,
+                                        monitor_size=self.logical,
                                         on_error=lambda message: self._ended(RuntimeError(message)))
             self.streamer.gate(self.gated, self.seat_active)
             self.streamer.start()

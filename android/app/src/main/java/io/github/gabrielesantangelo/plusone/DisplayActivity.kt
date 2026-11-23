@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -171,7 +173,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         }
         zoomChip = chip(R.string.mirror_mode_zoom) { setTouching(false) }
         touchChip = chip(R.string.mirror_mode_touch) { setTouching(true) }
-        val fit = chip(R.string.mirror_fit) { letterbox.resetZoom() }
+        val fit = chip(R.string.mirror_fit) { letterbox.fit() }
         modeBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -191,8 +193,8 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
     private fun configureMirror() {
         val current = DisplaySession.current
         val mirror = current?.mirror == true
-        letterbox.aspect = current?.aspect ?: displayAspect
-        letterbox.resetZoom()
+        letterbox.aspect = displayAspect
+        letterbox.begin(current?.takeIf { mirror })
         modeBar.visibility = if (mirror) View.VISIBLE else View.GONE
         touchChip.visibility = if (current?.control == true) View.VISIBLE else View.GONE
         setTouching(false)  // each mirror begins by moving and zooming: a touch would reach the PC
@@ -210,31 +212,59 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    /** child at aspect (width / height), as large as fits, centred on black; a mirror's picture can be zoomed into
-     * and moved (zoomMode: the touches are this view's; else the child's, which sends them to the PC). */
+    /** child at aspect (width / height), as large as fits, centred on black. A mirror's picture can be zoomed
+     * into and moved (zoomMode: the touches are this view's; else the child's, which sends them to the PC).
+     *
+     * What the user wants to see (the view: its centre, and how many times the monitor's width it is zoomed in) is
+     * not what the pictures show (the stream: the part of the monitor the PC cut and sent, the same). The view
+     * moves with the fingers at once, drawn from the pictures that are there; a moment after it settles the PC is
+     * asked for that part, and when its first picture is the one being shown (DisplaySession.onRoi) the stream
+     * is that part and the picture is sharp, at the same place on the screen. */
     private class Letterbox(context: Context, private val child: View, aspect: Float) : FrameLayout(context) {
         var aspect = aspect
             set(value) {
                 if (field != value) { field = value; requestLayout() }
             }
         var zoomMode = false
-        private var scale = 1f
-        private var tx = 0f
-        private var ty = 0f
+        private var session: DisplaySession? = null
+        // Centres as fractions of the monitor's width and height; zoom: times the monitor's width.
+        private var vu = 0.5f
+        private var vv = 0.5f
+        private var zoom = 1f
+        private var su = 0.5f
+        private var sv = 0.5f
+        private var sz = 1f
+        /** How much taller than the pictures the monitor is, in the proportions of the two (the pictures' height
+         * of a part is this much more than its width, as fractions of the monitor). */
+        private var shape = 1f
+        private val handler = Handler(Looper.getMainLooper())
+        private var asks = 0
+        private val ask = object : Runnable {
+            override fun run() {
+                val s = session ?: return
+                s.sendRoi(vu - 0.5f / zoom, vv - 0.5f * shape / zoom, 1f / zoom)
+                // The PC's answer is the stream taking this part: again if it does not (a lost packet).
+                if (!settled() && ++asks < ASKS) handler.postDelayed(this, ASK_AGAIN)
+            }
+        }
         private val scaler = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                zoomTo(scale * detector.scaleFactor, detector.focusX, detector.focusY)
+                zoomTo(zoom * detector.scaleFactor, detector.focusX, detector.focusY)
                 return true
             }
         })
         private val taps = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent) = true
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                if (scale > 1.05f) resetZoom() else zoomTo(DOUBLE_TAP_ZOOM, e.x, e.y)
+                if (zoom > 1.05f) fit() else zoomTo(DOUBLE_TAP_ZOOM, e.x, e.y)
                 return true
             }
             override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-                if (!scaler.isInProgress) { tx -= dx; ty -= dy; apply() }
+                if (!scaler.isInProgress && child.width > 0) {
+                    vu -= dx / (zoom * child.width)
+                    vv -= dy * shape / (zoom * child.height)
+                    moved()
+                }
                 return true
             }
         })
@@ -253,41 +283,83 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
             return true
         }
 
-        /** Whole again. */
-        fun resetZoom() {
-            scale = 1f; tx = 0f; ty = 0f
+        /** A session begins (a mirror of the monitor of this proportions, or a second screen: null). */
+        fun begin(mirror: DisplaySession?) {
+            handler.removeCallbacks(ask)
+            session?.onRoi = null
+            session = mirror
+            vu = 0.5f; vv = 0.5f; zoom = 1f
+            su = 0.5f; sv = 0.5f; sz = 1f  // what the PC begins with: the whole monitor, centred in the pictures
+            shape = if (mirror?.monitorAspect != null && aspect > 0) mirror.monitorAspect / aspect else 1f
+            mirror?.onRoi = { x, y, w, _ -> streamTo(x + w / 2, y + w * shape / 2, 1f / w) }
             apply()
         }
 
-        /** The picture at this scale, the point (fx, fy) of this view staying where it is. */
+        /** The whole monitor again. */
+        fun fit() {
+            zoom = 1f; vu = 0.5f; vv = 0.5f
+            moved(at = 0L)
+        }
+
+        /** The pictures are now of the part whose centre is (u, v), zoomed this much. */
+        private fun streamTo(u: Float, v: Float, z: Float) {
+            su = u; sv = v; sz = z
+            apply()
+        }
+
+        private fun settled() = Math.abs(su - vu) < 0.004f && Math.abs(sv - vv) < 0.004f && Math.abs(sz - zoom) < 0.01f * zoom
+
+        /** The picture at this zoom, the point (fx, fy) of this view staying where it is. */
         private fun zoomTo(wanted: Float, fx: Float, fy: Float) {
-            val s = wanted.coerceIn(1f, MAX_ZOOM)
-            val ratio = s / scale
+            if (child.width == 0) return
+            val z = wanted.coerceIn(1f, MAX_ZOOM)
             val cx = width / 2f
             val cy = height / 2f
-            tx = (fx - cx) - ((fx - cx) - tx) * ratio
-            ty = (fy - cy) - ((fy - cy) - ty) * ratio
-            scale = s
-            apply()
+            val uf = vu + (fx - cx) / (zoom * child.width)
+            val vf = vv + (fy - cy) * shape / (zoom * child.height)
+            vu = uf - (fx - cx) / (z * child.width)
+            vv = vf - (fy - cy) * shape / (z * child.height)
+            zoom = z
+            moved()
         }
 
-        /** The scale and the shift, the shift kept within the picture's overflow (none while it fits). */
+        /** The view changed: kept within the monitor, drawn now, the PC asked once it settles. */
+        private fun moved(at: Long = ASK_AFTER) {
+            val hx = 0.5f / zoom
+            val hy = 0.5f * shape / zoom
+            vu = if (hx >= 0.5f) 0.5f else vu.coerceIn(hx, 1f - hx)
+            vv = if (hy >= 0.5f) 0.5f else vv.coerceIn(hy, 1f - hy)
+            apply()
+            if (session != null) {
+                asks = 0
+                handler.removeCallbacks(ask)
+                handler.postDelayed(ask, at)
+            }
+        }
+
+        /** The pictures drawn so that the view's part of the monitor is what is on the screen: scaled by what
+         * the view zooms more than the stream, moved so that the view's centre is the screen's. */
         private fun apply() {
-            val overX = maxOf(0f, (child.width * scale - width) / 2f)
-            val overY = maxOf(0f, (child.height * scale - height) / 2f)
-            tx = tx.coerceIn(-overX, overX)
-            ty = ty.coerceIn(-overY, overY)
+            val s = zoom / sz
             child.pivotX = child.width / 2f
             child.pivotY = child.height / 2f
-            child.scaleX = scale
-            child.scaleY = scale
-            child.translationX = tx
-            child.translationY = ty
+            child.scaleX = s
+            child.scaleY = s
+            child.translationX = -s * (vu - su) * sz * child.width
+            child.translationY = -s * (vv - sv) * sz / shape * child.height
+        }
+
+        override fun onDetachedFromWindow() {
+            handler.removeCallbacks(ask)
+            super.onDetachedFromWindow()
         }
 
         companion object {
             const val MAX_ZOOM = 6f
             const val DOUBLE_TAP_ZOOM = 2.5f
+            const val ASK_AFTER = 120L   // ms after the view settles
+            const val ASK_AGAIN = 700L   // ms: the PC did not answer
+            const val ASKS = 5
         }
 
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
@@ -305,6 +377,7 @@ class DisplayActivity : Activity(), SurfaceHolder.Callback {
             val x = (width - child.measuredWidth) / 2
             val y = (height - child.measuredHeight) / 2
             child.layout(x, y, x + child.measuredWidth, y + child.measuredHeight)
+            apply()
         }
     }
 

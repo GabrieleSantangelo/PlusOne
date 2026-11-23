@@ -19,17 +19,34 @@ the user allowed it on the PC, to use.
 
 ## What the picture is
 
-- The monitor (not a virtual one: the primary logical monitor that is not `Meta-*`) **in its own proportions** (a
-  21:9 monitor is sent 21:9: `appdisplay.mirror_size`, never larger than it is, 3840 px on its longest side at
-  most), at most **30 fps** (`MIRROR_FPS`: power and Wi-Fi), a bitrate cap for a screen that stands still
-  (`MIRROR_KBPS`), the same codec negotiation, congestion control and budget as a second screen. The `display`
-  request carries `stream_width`, `stream_height` and `control`.
+- The pictures have the **tablet's proportions**, 2560 px on the longest side (`appdisplay.mirror_frame`), at most
+  **30 fps** (`MIRROR_FPS`), a bitrate cap for a screen that stands still (`MIRROR_KBPS`), the codec negotiation,
+  congestion control and budget of a second screen. The monitor (the primary logical one that is not `Meta-*`) is
+  shown in them with black borders where it is not as tall (a 21:9 monitor on a 16:10 tablet).
+- **Zoomed in, the PC sends only the part that is seen**, at the same size: the bandwidth does not grow with the zoom
+  and the detail is the monitor's own (`videobox` in the capture chain). The `display` request carries
+  `monitor_width`, `monitor_height` and `control`.
 - The cursor is in the picture.
+
+### The part shown (ROI)
+
+- Tablet -> PC, `ROI` (kind 7) on the media channel: `x, y, w, w` as signed 16 bits, 16384 for the monitor's whole
+  width or height; the top left of the part and its width (its height follows from the pictures' proportions). Sent
+  about 120 ms after the view settles, again every 700 ms up to five times until the pictures are of it.
+- PC -> tablet, `ROI_ACK` (kind 8): the frame number from which the pictures are of the part (the frame at which the
+  PC set it: the cut is made on the frame's buffer itself, in a pad probe), and the part really cut (even pixels; a
+  part taller than the monitor is centred on it). It goes with five frames in a row (a datagram may be lost).
+- The tablet draws its view from the pictures it has, scaled and moved at once as the fingers go; when the decoder
+  shows the ack's frame (the decoder's presentation time is the frame number) the pictures are of the part and the
+  drawing is exact: sharp, at the same place on the screen (`DisplayActivity.Letterbox`).
+- Touch and the pen are told in the pictures' coordinates (0..65535 of the screen); the PC puts them in the part
+  shown (`Viewport`) and never outside the monitor.
 
 ## On the tablet: zoom, move, touch
 
-- **Move and zoom** (the start of each mirror): pinch to zoom (1 to 6 times), drag to move, double tap to zoom
-  in on the point and again to be whole (`DisplayActivity.Letterbox`). Nothing goes to the PC.
+- **Move and zoom** (the start of each mirror): pinch to zoom (1 to 6 times the monitor's width), drag to move,
+  double tap to zoom in on the point and again to be whole (`DisplayActivity.Letterbox`). Nothing goes to the PC
+  but the part to send.
 - **Touch**, in the small bar over the picture (bottom right: "Move and zoom", "Touch", "Fit"): what is touched
   goes to the PC as for a second screen (fingers as a touchpad, the pen), through the zoom (`DisplaySession.sendsInput`).
   The bar shows "Touch" only where the PC allows it.

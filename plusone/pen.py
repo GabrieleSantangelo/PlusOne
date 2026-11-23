@@ -224,9 +224,12 @@ class UhidPen:
 class PointerPen:
     """Fallback: hover moves the pointer, tip = left button, barrel = right."""
 
-    def __init__(self, injector, size):
+    def __init__(self, injector, size, view=None):
+        """view: what part of the monitor the tablet shows (x, y, w, h as fractions of it; appdisplay.Viewport):
+        the pen is told in the tablet's picture, which a mirror zoomed into is a part of the monitor."""
         self.injector = injector
         self.size = size
+        self.view = view
         self.buttons = 0
         log("pen: no access to /dev/uhid, the pen drives the pointer (no pressure)")
 
@@ -236,7 +239,11 @@ class PointerPen:
         bits = data[1]
         x, y = struct.unpack("<HH", data[2:6])
         if bits & IN_RANGE:
-            self.injector.pointer_move(x * self.size[0] / AXIS_MAX, y * self.size[1] / AXIS_MAX)
+            fx, fy = x / AXIS_MAX, y / AXIS_MAX
+            if self.view is not None:
+                fx = min(1.0, max(0.0, self.view.x + fx * self.view.w))
+                fy = min(1.0, max(0.0, self.view.y + fy * self.view.h))
+            self.injector.pointer_move(fx * self.size[0], fy * self.size[1])
         for mask, button in ((TIP, BTN_LEFT), (BARREL, BTN_RIGHT)):
             pressed = bool(bits & mask) and bool(bits & IN_RANGE)
             if pressed != bool(self.buttons & mask):

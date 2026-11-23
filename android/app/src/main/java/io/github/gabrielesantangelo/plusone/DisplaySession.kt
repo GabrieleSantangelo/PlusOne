@@ -36,10 +36,53 @@ class DisplaySession(private val packets: Packets, private val hevc: Boolean = f
                      val mirror: Boolean = false,
                      /** Of a mirror: whether the PC lets touch and the pen through (its user allowed it). */
                      val control: Boolean = false,
-                     /** Of a mirror: the proportions of its picture (the monitor's own), else null: the tablet's. */
-                     val aspect: Float? = null) {
+                     /** Of a mirror: the monitor's proportions (width / height), else null. */
+                     val monitorAspect: Float? = null) {
     /** Of a mirror: the user chose to touch (the overlay's switch), not to move and zoom. */
     @Volatile var touching = false
+
+    // -- a mirror zoomed into: the part of the monitor the pictures show ---------------------------------
+    /** The PC says the pictures are of this part of the monitor (x, y, width, height, as fractions of it) from now:
+     * on the main thread, when the first frame of it is the one being shown. */
+    @Volatile var onRoi: ((Float, Float, Float, Float) -> Unit)? = null
+    private class RoiAck(val frame: Long, val x: Float, val y: Float, val w: Float, val h: Float)
+    private val roiLock = Any()
+    private var pendingRoi: RoiAck? = null
+    private var shownRoi: RoiAck? = null
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** The part of the monitor wanted: its top left and its width, as fractions of the monitor. */
+    fun sendRoi(x: Float, y: Float, w: Float) {
+        val b = ByteBuffer.allocate(9).order(ByteOrder.BIG_ENDIAN).put(ROI)
+        for (v in floatArrayOf(x, y, w, w)) b.putShort(Math.round(v * ROI_SCALE).toShort())
+        send(b.array())
+    }
+
+    private fun roiAck(b: ByteBuffer) {
+        val frame = b.int.toLong() and 0xffffffffL
+        val ack = RoiAck(frame, b.short / ROI_SCALE, b.short / ROI_SCALE, b.short / ROI_SCALE, b.short / ROI_SCALE)
+        synchronized(roiLock) {
+            // The same part again (the ack comes with a few frames): nothing new.
+            val same = shownRoi?.let { near(it, ack) } == true || pendingRoi?.let { near(it, ack) } == true
+            if (!same) pendingRoi = ack
+        }
+    }
+
+    private fun near(a: RoiAck, b: RoiAck) =
+        Math.abs(a.x - b.x) < 1e-4 && Math.abs(a.y - b.y) < 1e-4 && Math.abs(a.w - b.w) < 1e-4
+
+    /** A frame is being shown: the part it is of takes over once it is the ack's own frame. */
+    private fun roiShown(frame: Long) {
+        val ack = synchronized(roiLock) {
+            val pending = pendingRoi
+            if (pending != null && frame >= pending.frame) {
+                pendingRoi = null
+                shownRoi = pending
+                pending
+            } else null
+        } ?: return
+        mainHandler.post { onRoi?.invoke(ack.x, ack.y, ack.w, ack.h) }
+    }
 
     /** Whether what is touched here goes to the PC: a second screen always; a mirror only where the PC lets it, and
      * while the overlay is on "touch". */
@@ -148,6 +191,7 @@ class DisplaySession(private val packets: Packets, private val hevc: Boolean = f
 
             override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
                 decoded(info.presentationTimeUs, System.nanoTime())
+                if (mirror) roiShown(info.presentationTimeUs)
                 try {
                     codec.releaseOutputBuffer(index, true)  // now: no waiting for a presentation time
                     lastFrameAt = android.os.SystemClock.uptimeMillis()
@@ -226,6 +270,7 @@ class DisplaySession(private val packets: Packets, private val hevc: Boolean = f
             when (b.get()) {
                 VIDEO -> if (b.remaining() > VIDEO_HEADER) video(b)
                 PONG -> if (b.remaining() >= PONG_SIZE) pong(b.long, b.long)
+                ROI_ACK -> if (mirror && b.remaining() >= ROI_ACK_SIZE) roiAck(b)
             }
         }
     }
@@ -402,6 +447,10 @@ class DisplaySession(private val packets: Packets, private val hevc: Boolean = f
         const val PONG: Byte = 4
         const val STATS: Byte = 5
         const val INPUT: Byte = 6
+        const val ROI: Byte = 7
+        const val ROI_ACK: Byte = 8
+        const val ROI_SCALE = 16384f          // 1.0 of the monitor in the packets' signed 16 bits
+        const val ROI_ACK_SIZE = 4 + 4 * 2    // after the kind: frame, x, y, width, height
         const val MAX_WIDTH = 3840
         const val MAX_HEIGHT = 2400
         const val KEYFRAME_AGAIN = 250_000_000L  // ns

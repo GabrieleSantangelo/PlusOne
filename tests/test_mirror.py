@@ -78,25 +78,30 @@ def test_not_served_while_not_allowed():
     assert not service.serving
 
 
-# -- how large the monitor's picture is sent, and what is not a monitor of this PC's ---------------------
+# -- the size of a mirror's pictures: the tablet's proportions ----------------------------------------
 
 from plusone import appdisplay  # noqa: E402
 
 
-@pytest.mark.parametrize("monitor, sent", [
-    ((3440, 1440), (3440, 1440)),   # the ultrawide as it is: the tablet zooms into it
-    ((1920, 1080), (1920, 1080)),   # never larger than it is
-    ((7680, 3200), (3840, 1600)),   # an 8K one is brought to 3840 on its longest side
-    ((1366, 767), (1366, 768)),     # both sides even
-    ((1440, 3440), (1600, 3840)),   # a monitor turned: its height is the longest side
+@pytest.mark.parametrize("tablet, frame", [
+    ((2800, 1752), (2560, 1602)),   # the Tab S10 FE+: its proportions, 2560 on the long side
+    ((1752, 2800), (2560, 1602)),   # held either way
+    ((1920, 1200), (2560, 1600)),
 ])
-def test_the_picture_of_a_monitor(monitor, sent):
-    got = appdisplay.mirror_size(monitor)
-    assert got == sent or (got[0] % 2 == 0 and got[1] % 2 == 0 and max(got) <= appdisplay.MIRROR_MAX)
-    if sent == got:
-        assert max(got) <= appdisplay.MIRROR_MAX
+def test_the_pictures_have_the_tablets_proportions(tablet, frame):
+    got = appdisplay.mirror_frame(tablet)
+    assert got == frame and got[0] % 2 == 0 and got[1] % 2 == 0
 
 
-def test_the_picture_keeps_the_monitors_proportions():
-    width, height = appdisplay.mirror_size((7680, 3200))
-    assert abs(width / height - 7680 / 3200) < 0.01
+def test_a_viewport_maps_touches_into_the_monitor_and_not_past_it():
+    view = appdisplay.Viewport()
+    view.set(0.25, -0.2, 0.5, 1.2)
+    fingers = []
+    monitor = types.SimpleNamespace(touch_down=lambda *a: fingers.append(a), touch_motion=lambda *a: None,
+                                    touch_up=lambda *a: None, pointer_move=lambda *a: None,
+                                    pointer_button=lambda *a: None, pointer_axis=lambda *a: None)
+    touch = appdisplay.Input(monitor, (3440, 1440), lambda: None, scale=1, view=view)
+    body = bytes([appdisplay.INPUT, 1]) + appdisplay.FINGER.pack(1, 32768, 0) + bytes([0])
+    touch.packet(body)
+    assert touch.gesture.start[1][0] == pytest.approx((0.25 + 0.5 * 32768 / 65535) * 3440)
+    assert touch.gesture.start[1][1] == 0.0  # the border above the monitor is the monitor's top
