@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.IBinder
 import android.os.SystemClock
 import android.provider.Settings
@@ -93,10 +95,19 @@ class CompanionService : Service(), LinkServer.Host {
     }
 
     private val rearming = Debounce(REARM_DELAY, { task, ms -> handler.postDelayed(task, ms) },
-        { task -> handler.removeCallbacks(task) }) {
+        { task -> handler.removeCallbacks(task) }) { runRearm() }
+
+    /** The user's button: the PC is looked for now, not a moment after the last change. */
+    fun searchNow() {
+        rearming.stop()
+        handler.post { runRearm() }
+    }
+
+    private fun runRearm() {
         Rearm(listOf(
             // The sessions' paths looked at now: a dead one (the network before) is found in a moment, not
             // after the core's own timeouts, and the PC is reached for again.
+            "search" to { io.github.gabrielesantangelo.plusone.link.LinkStatus.searchFor() },
             "kick" to { link?.kick() },
             // Not listening yet (it failed at the start: nothing could be reached): again.
             "listen" to { link?.let { listenLink(it) } },
@@ -128,6 +139,9 @@ class CompanionService : Service(), LinkServer.Host {
         super.onCreate()
         instance = this
         Notifications.channels(this)
+        // The tablet looks for its PC from the start, and says what it finds (the quiet notification, the main screen).
+        io.github.gabrielesantangelo.plusone.link.LinkStatus.searchFor()
+        io.github.gabrielesantangelo.plusone.link.LinkStatus.listenState(connectionChanged)
         try {
             startForeground(Notifications.SERVICE_ID, Notifications.ready(this),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
@@ -286,6 +300,7 @@ class CompanionService : Service(), LinkServer.Host {
 
     override fun onDestroy() {
         instance = null
+        io.github.gabrielesantangelo.plusone.link.LinkStatus.unlistenState(connectionChanged)
         rearming.stop()
         runCatching { unregisterReceiver(bluetoothChanged) }
         // Not left held for a process that goes on (not always ready, stopped when idle).
@@ -448,8 +463,29 @@ class CompanionService : Service(), LinkServer.Host {
         val kinds = now.map { it.kind }.toSet()
         val pcs = now.map { it.link.pc }.distinct().joinToString(", ")
         displaying?.let { return Notifications.displaying(this, it) }
-        return if (kinds.isEmpty()) Notifications.ready(this) else Notifications.capturing(this, kinds, pcs)
+        return if (kinds.isEmpty()) Notifications.ready(this, connectionText()) else Notifications.capturing(this, kinds, pcs)
     }
+
+    /** What the quiet notification says of the PC: connected to which, by what; being looked for; or none. Null
+     * while nothing is paired (it says what the app is for). */
+    private fun connectionText(): String? {
+        val status = io.github.gabrielesantangelo.plusone.link.LinkStatus
+        val paired = io.github.gabrielesantangelo.plusone.link.Paired.all(this)
+        if (paired.isEmpty()) return null
+        return when (status.connection()) {
+            io.github.gabrielesantangelo.plusone.link.Connection.CONNECTED -> {
+                val pc = status.current() ?: return null
+                getString(R.string.notification_connected,
+                    io.github.gabrielesantangelo.plusone.link.LinkServer.readable(paired[pc.id] ?: pc.name),
+                    getString(R.string.via, status.name(this, pc.path, inSentence = true)))
+            }
+            io.github.gabrielesantangelo.plusone.link.Connection.SEARCHING -> getString(R.string.notification_searching)
+            io.github.gabrielesantangelo.plusone.link.Connection.DISCONNECTED -> getString(R.string.notification_disconnected)
+        }
+    }
+
+    /** The notification follows the connection (it changes a few times a day: no more than that). */
+    private val connectionChanged: () -> Unit = { showSessions() }
 
     /** What the notification says, when only that changed. */
     fun showSessions() =
@@ -486,6 +522,7 @@ class CompanionService : Service(), LinkServer.Host {
         const val TAG = io.github.gabrielesantangelo.plusone.link.TAG
         const val ELEVATE_WAIT = 5_000L        // ms for CaptureActivity to bring the app in front
         const val IDLE_CHECK = 60_000L         // ms
+        const val RESTART_GAP = 800L           // ms between the service's stop and its start, for the restart by hand
         const val REARM_DELAY = 2_000L         // ms after the last change of the networks (or the like) before announcing again
         const val ANNOUNCE_CHECK = 15_000L     // ms: a pairing window shut by its time is said this soon
         const val IDLE_STOP = 10 * 60_000L     // ms without a PC when not always ready
@@ -498,6 +535,19 @@ class CompanionService : Service(), LinkServer.Host {
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, CompanionService::class.java))
+        }
+
+        /** The user's button: the PC is looked for now (the service is started if it was not running). */
+        fun searchNow(context: Context) {
+            instance?.searchNow() ?: start(context)
+        }
+
+        /** The user's button: the service stops, and starts again a moment after (the core, the announcements, the
+         * sessions: all new). The process is the same. */
+        fun restart(context: Context) {
+            val app = context.applicationContext
+            app.stopService(Intent(app, CompanionService::class.java))
+            Handler(Looper.getMainLooper()).postDelayed({ start(app) }, RESTART_GAP)
         }
 
         /** A PC's accessory, by cable (UsbActivity): to the link's core once

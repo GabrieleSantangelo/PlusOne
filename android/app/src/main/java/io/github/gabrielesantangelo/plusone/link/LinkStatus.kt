@@ -38,7 +38,38 @@ object LinkStatus {
     @Volatile var paths: Map<String, Map<Long, Path>> = emptyMap()
         private set
     private val listeners = CopyOnWriteArrayList<(Pc?, Pc?) -> Unit>()
+    private val stateListeners = CopyOnWriteArrayList<() -> Unit>()
     private val main = Handler(Looper.getMainLooper())
+
+    /** When the tablet stops being taken as searching for its PC (SystemClock.elapsedRealtime), see searchFor. */
+    @Volatile private var searchingUntil = 0L
+    @Volatile private var lastConnection: Connection? = null
+
+    /** The tablet looks for its PC: it was just started, the network changed (Rearm) or a session was lost. It
+     * says so for ConnectionJudge.SEARCH_MS, then that it is not connected, if none came. */
+    fun searchFor(now: Long = android.os.SystemClock.elapsedRealtime()) {
+        searchingUntil = now + ConnectionJudge.SEARCH_MS
+        main.post { connectionChanged() }
+        main.postDelayed({ connectionChanged() }, ConnectionJudge.SEARCH_MS + 100)
+    }
+
+    /** What the tablet says of its PC now (the one the user cares about, see current). */
+    fun connection(device: String? = null, now: Long = android.os.SystemClock.elapsedRealtime()): Connection {
+        val pc = current(device)
+        return ConnectionJudge.judge(pc, pc?.let { paths[it.id].orEmpty().values }.orEmpty(), searchingUntil, now)
+    }
+
+    /** listener() on the main thread whenever connection() says another word. */
+    fun listenState(listener: () -> Unit) = stateListeners.add(listener)
+    fun unlistenState(listener: () -> Unit) = stateListeners.remove(listener)
+
+    private fun connectionChanged() {
+        val now = connection()
+        if (now != lastConnection) {
+            lastConnection = now
+            for (listener in stateListeners) listener()
+        }
+    }
 
     /** listener(before, now) on the main thread, for each change of a PC's
      * path or transport (a TCP path moved to QUIC: the same path). */
@@ -65,7 +96,9 @@ object LinkStatus {
         }
         if (now == null) paths = paths - id
         pcs = pcs.toMutableMap().apply { if (now == null) remove(id) else put(id, now) }
+        if (before != null && now == null) searchFor()
         if (before != now) main.post { for (listener in listeners) listener(before, now) }
+        main.post { connectionChanged() }
     }
 
     /** The core stopped (the service did): no PC has a session with it, and
@@ -77,6 +110,7 @@ object LinkStatus {
         paths = emptyMap()
         pcs = emptyMap()
         if (before.isNotEmpty()) main.post { for (pc in before) for (listener in listeners) listener(pc, null) }
+        main.post { connectionChanged() }
     }
 
     /** The path a session with device is on now: its PC's over the link's
@@ -101,6 +135,7 @@ object LinkStatus {
         val before = known[told.id]
         val now = if (told.state == "failed" || told.state == "closed") known - told.id else known + (told.id to told)
         paths = paths + (pc to now)
+        main.post { connectionChanged() }
         if (told.state == "suspect" || told.state == "failed" || before?.state == "suspect") {
             Log.i(LinkCore.TAG, "link: the ${told.kind} path (${told.id}) is ${told.state}, " +
                 "nothing heard for ${told.silentMs} ms")

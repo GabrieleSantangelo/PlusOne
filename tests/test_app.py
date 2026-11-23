@@ -256,3 +256,40 @@ def test_a_tablet_seen_on_the_network_hurries_what_looks_for_it():
     seen[0] = []  # (gone from the network: nothing to hurry)
     app.PlusOneApp._on_nearby(fake)
     assert told == ["apply"]
+
+
+# -- what the window says of the tablet (docs/CONNECTION.md) -------------------------------------------
+
+@pytest.mark.parametrize("controller, probed, expected", [
+    ("streaming", None, "connected"),         # the second screen runs: it is there, whatever the probe says
+    ("idle", "connected", "connected"),       # it answered an ack
+    ("idle", "searching", "searching"),
+    ("idle", "disconnected", "disconnected"),
+    ("connecting", "disconnected", "searching"),  # the second screen is looking for it again
+    ("idle", None, None),                     # nothing probes it: nothing is known
+])
+def test_connection_of_the_tablet_in_use(controller, probed, expected):
+    import types
+
+    from plusone import app as plusone_app
+
+    cls = next(c for c in vars(plusone_app).values() if isinstance(c, type) and hasattr(c, "connection_changed"))
+    app = cls.__new__(cls)
+    app.tablets = types.SimpleNamespace(active=lambda: types.SimpleNamespace(fingerprint="aa" * 32))
+    app.controller = types.SimpleNamespace(state=controller)
+    app.devices = types.SimpleNamespace(connection=lambda: probed)
+    app.paths = types.SimpleNamespace(path=lambda device: "Wi-Fi")
+    state, by = app.connection()
+    assert state == expected
+    assert (by == "Wi-Fi") == (expected == "connected")
+
+
+def test_no_tablet_no_connection():
+    import types
+
+    from plusone import app as plusone_app
+
+    cls = next(c for c in vars(plusone_app).values() if isinstance(c, type) and hasattr(c, "connection_changed"))
+    app = cls.__new__(cls)
+    app.tablets = types.SimpleNamespace(active=lambda: None)
+    assert app.connection() == (None, None)

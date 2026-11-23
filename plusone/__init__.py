@@ -5,7 +5,7 @@ import os
 import tempfile
 import time
 
-__version__ = "0.10.51"
+__version__ = "0.10.52"
 
 _handlers = []
 

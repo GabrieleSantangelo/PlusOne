@@ -34,6 +34,12 @@ RETRY_MOST = 30.0
 # tablet with this app; the others only if an app of before did not serve it.
 FEATURES = ("camera", "microphone", "speakers")
 
+# What the window says of the tablet (docs/CONNECTION.md): answered lately, being looked for (the first
+# RETRY_FAST attempts after a start, a nudge or a loss), or not there (the slow attempts of a tablet away).
+CONNECTED = "connected"
+SEARCHING = "searching"
+DISCONNECTED = "disconnected"
+
 
 class ChannelProbe:
     """The probe over a feature's control channel on the link (channels.ChannelLink)."""
@@ -111,8 +117,11 @@ class Presence:
     theirs, and the numbers."""
 
     def __init__(self, where, on_change, connect=None, clock=time.monotonic, every=None, wait=None, misses=None,
-                 retry=None, retry_most=None):
+                 retry=None, retry_most=None, on_state=None):
         self.where, self.on_change = where, on_change
+        self.on_state = on_state  # on_state(state) on the main loop when what state says changes (see below)
+        self.failures = 0  # attempts in a row that did not reach the tablet
+        self._state_told = None
         self.connect = connect or Connector()
         self.clock = clock
         # (a retry given, as the tests do, is the wait always, unless retry_most says otherwise)
@@ -135,12 +144,37 @@ class Presence:
                 return
             self._wanted = wanted
             self._wake()
+            self.failures = 0
             if wanted:
                 self._thread = threading.Thread(target=self._run, args=(self._epoch,), name="plusone-presence",
                                                 daemon=True)
                 self._thread.start()
             else:
                 self.present = self._told = False
+        self._notice()
+
+    @property
+    def state(self):
+        """CONNECTED while the tablet answers; else SEARCHING for the first RETRY_FAST attempts (a start, a
+        nudge, a tablet just lost), DISCONNECTED after (it is still tried, ever more seldom); None while not
+        probed: nothing is known."""
+        if not self._wanted:
+            return None
+        if self.present:
+            return CONNECTED
+        return SEARCHING if self.failures < RETRY_FAST else DISCONNECTED
+
+    def _notice(self):
+        """Tells the main loop when state changed (what it is by the time it gets there)."""
+        if self.on_state is not None and self.state != self._state_told:
+            GLib.idle_add(self._tell_state)
+
+    def _tell_state(self):
+        state = self.state
+        if state != self._state_told:
+            self._state_told = state
+            self.on_state(state)
+        return False
 
     def retarget(self):
         """The tablet in use is another: not known to answer until it does."""
@@ -150,9 +184,11 @@ class Presence:
             self._wake()
             if self.present:
                 self._set(False)  # (the lock is held: _set only tells the main loop)
+            self.failures = 0
             self._thread = threading.Thread(target=self._run, args=(self._epoch,), name="plusone-presence",
                                             daemon=True)
             self._thread.start()
+        self._notice()
 
     def nudge(self):
         """The PC woke from suspend, its network changed, or the tablet was seen (resume.py, discovery): the
@@ -163,9 +199,11 @@ class Presence:
                 return
             log("presence: asked again now")
             self._wake()
+            self.failures = 0
             self._thread = threading.Thread(target=self._run, args=(self._epoch,), name="plusone-presence",
                                             daemon=True)
             self._thread.start()
+        self._notice()
 
     def stop(self):
         self.want(False)
@@ -196,6 +234,10 @@ class Presence:
                 if not self._current(epoch):
                     return
             failures = 0 if self._session(epoch) else failures + 1
+            with self._cv:
+                if self._current(epoch):
+                    self.failures = failures
+            self._notice()
             if not self._sleep(self.retry_after(failures), epoch):
                 return
 
@@ -280,6 +322,7 @@ class Presence:
         if changed:
             log("presence: the tablet", "answers" if present else "does not answer")
             GLib.idle_add(self._tell)
+        self._notice()
 
     def _tell(self):
         # What it is by the time the main loop gets to it: a stall that came and went meanwhile is not told.

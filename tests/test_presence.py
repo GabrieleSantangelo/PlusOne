@@ -348,3 +348,72 @@ def test_a_session_that_never_got_a_pong_counts_as_away_for_the_waits():
         watch = presence.Presence(lambda: ([], "a1b2"), lambda present: None, connect=tablet.connect, **FAST)
         watch._wanted = True  # (what want(True) does, without the thread)
         assert watch._session(watch._epoch) is reached
+
+
+# -- what the window says: connected, searching, disconnected (docs/CONNECTION.md) --------------------
+
+def make_states(tablet, **numbers):
+    states = []
+    watch = presence.Presence(lambda: ([("10.0.0.2", 1)], "a1b2"), lambda present: None, connect=tablet.connect,
+                              on_state=lambda state: states.append((state, threading.current_thread())),
+                              **{**FAST, **numbers})
+    return watch, states
+
+
+def test_state_is_none_while_nothing_is_probed():
+    watch, states = make_states(Tablet(FakeProbe("pong")))
+    assert watch.state is None
+    spin(lambda: False, timeout=0.1)
+    assert states == []
+
+
+def test_state_goes_from_searching_to_connected_on_the_main_loop():
+    watch, states = make_states(Tablet(FakeProbe("pong")))
+    try:
+        watch.want(True)
+        assert spin(lambda: [s for s, _t in states][-1:] == [presence.CONNECTED])
+        # (searching, if the main loop got there before the first pong: not told otherwise)
+        assert [s for s, _t in states] in ([presence.CONNECTED], [presence.SEARCHING, presence.CONNECTED])
+        assert {t for _s, t in states} == {threading.main_thread()}
+    finally:
+        watch.stop()
+    assert spin(lambda: states[-1][0] is None)  # no longer probed: nothing known
+
+
+def test_a_tablet_not_reached_is_searched_for_then_disconnected_not_forever_searching():
+    tablet = Tablet()  # nothing to connect to
+    watch, states = make_states(tablet)
+    try:
+        watch.want(True)
+        assert spin(lambda: [s for s, _t in states][-1:] == [presence.DISCONNECTED])
+        assert [s for s, _t in states] == [presence.SEARCHING, presence.DISCONNECTED]
+        assert watch.failures >= presence.RETRY_FAST
+    finally:
+        watch.stop()
+
+
+def test_a_tablet_lost_is_searched_for_again_and_a_nudge_begins_the_search_anew():
+    first = FakeProbe("pong", "miss")
+    tablet = Tablet(first)
+    watch, states = make_states(tablet, retry=0.3)  # (the fast attempts take a while: searching shows)
+    try:
+        watch.want(True)
+        assert spin(lambda: watch.state == presence.CONNECTED)
+        assert spin(lambda: watch.state == presence.SEARCHING)  # lost: looked for again, not "not there" yet
+        tablet.probes[:] = []  # (nothing answers the next tries)
+        assert spin(lambda: watch.state == presence.DISCONNECTED, timeout=10)
+        tablet.probes[:] = [FakeProbe("pong")]
+        watch.nudge()
+        assert watch.state == presence.SEARCHING  # a nudge begins the search anew
+        assert spin(lambda: watch.state == presence.CONNECTED)
+        assert spin(lambda: states[-1][0] == presence.CONNECTED)
+    finally:
+        watch.stop()
+
+
+def test_a_state_that_came_and_went_before_the_main_loop_looked_is_not_told():
+    watch, states = make_states(Tablet(FakeProbe("pong")))
+    watch.want(True)
+    watch.want(False)  # before the main loop ran
+    spin(lambda: False, timeout=0.2)
+    assert [s for s, _t in states if s is not None] == []

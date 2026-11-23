@@ -9,7 +9,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from . import __version__, link, log, once, pen, wifi  # noqa: E402
+from . import __version__, link, log, once, pen, presence, wifi  # noqa: E402
 from .app import APP_ID, IN_FLATPAK, set_shell_extension, shell_extension_state  # noqa: E402
 from .devices import neural_available  # noqa: E402
 from .engine import State, parse_size  # noqa: E402
@@ -140,6 +140,9 @@ class Window(Adw.ApplicationWindow):
         self.add_breakpoint(narrow)
         app.listeners.append(self._refresh)
         self.connect("close-request", self._on_close)
+        # While this window shows the tablet's state, the tablet is probed for it (docs/CONNECTION.md).
+        self.connect("map", lambda _w: self.app.devices.watch(True))
+        self.connect("unmap", lambda _w: self.app.devices.watch(False))
 
     def _build(self):
         self.device_rows = {}  # camera, microphone, speakers: their switches
@@ -186,10 +189,20 @@ class Window(Adw.ApplicationWindow):
         self.where_label = Gtk.Label(xalign=0, css_classes=["caption", "dim-label"], ellipsize=Pango.EllipsizeMode.END)
         names.append(self.name_label)
         names.append(self.where_label)
+        names.set_hexpand(True)
         card.append(names)
+        # Whether the tablet answers (docs/CONNECTION.md): a tick, a spinner while it is looked for, or a crossed link.
+        self.link_icon = Gtk.Image(pixel_size=16, valign=Gtk.Align.CENTER)
+        self.link_spinner = Gtk.Spinner(spinning=True, visible=False, valign=Gtk.Align.CENTER)
+        card.append(self.link_spinner)
+        card.append(self.link_icon)
         self.name_button = Gtk.Button(child=card, css_classes=["flat"], margin_start=6, margin_end=6,
                                       margin_top=6, margin_bottom=6, tooltip_text=_("Choose the tablet"))
         self.name_button.connect("clicked", lambda b: self.show_section("tablets"))
+        # Looked for now, whatever the wait was (the user's, when the automatic search does not find it).
+        self.search_button = Gtk.Button(icon_name="view-refresh-symbolic", css_classes=["flat", "circular"],
+                                        valign=Gtk.Align.CENTER, margin_end=6, tooltip_text=_("Look for the tablet now"))
+        self.search_button.connect("clicked", lambda b: self.app.search_now())
         self.sidebar_list = Gtk.ListBox(css_classes=["navigation-sidebar"])
         self.sidebar_rows, self.sidebar_marks = {}, {}
         for key, icon, title in SECTIONS:
@@ -205,7 +218,11 @@ class Window(Adw.ApplicationWindow):
             self.sidebar_rows[key], self.sidebar_marks[key] = row, mark
         self.sidebar_list.connect("row-activated", lambda _l, row: self.show_section(row.key))
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        box.append(self.name_button)
+        top = Gtk.Box()
+        self.name_button.set_hexpand(True)
+        top.append(self.name_button)
+        top.append(self.search_button)
+        box.append(top)
         box.append(Gtk.ScrolledWindow(child=self.sidebar_list, vexpand=True,
                                       hscrollbar_policy=Gtk.PolicyType.NEVER))
         toolbar = Adw.ToolbarView(content=box)
@@ -380,6 +397,20 @@ class Window(Adw.ApplicationWindow):
         self._wifi_handler = self.wifi_row.connect("notify::active", lambda row, _p: self._set_low_latency(row))
         group.add(self.wifi_row)
         page.add(group)
+        # By hand, when the link does not find the tablet and the search does not either.
+        group = Adw.PreferencesGroup()
+        search = Adw.ActionRow(title=_("Look for the tablet now"), activatable=True,
+                               subtitle=_("Asks again on the network, by Bluetooth and by cable"))
+        search.add_prefix(Gtk.Image(icon_name="view-refresh-symbolic"))
+        search.connect("activated", lambda r: self.app.search_now())
+        group.add(search)
+        if self.app.can_restart_link():
+            restart = Adw.ActionRow(title=_("Restart the link"), activatable=True,
+                                    subtitle=_("The service that holds the connection with the tablet starts again"))
+            restart.add_prefix(Gtk.Image(icon_name="system-reboot-symbolic"))
+            restart.connect("activated", lambda r: self.app.restart_link())
+            group.add(restart)
+        page.add(group)
         self.tablet_rows = []
         return page
 
@@ -449,9 +480,8 @@ class Window(Adw.ApplicationWindow):
             return
         state = self.controller.state
         self.name_label.set_label(tablet.name)
-        here = bool(self.app.tablets.addresses(tablet))
-        self.where_label.set_label(_("Second screen") if state == State.STREAMING
-                                   else _("Ready") if here else _("Not found"))
+        link_state, by = self.app.connection()
+        self._show_connection(link_state, by, state == State.STREAMING)
         self._refresh_tablets(tablet)
         for kind in DEVICES:
             row = self.device_rows[kind]
@@ -481,12 +511,42 @@ class Window(Adw.ApplicationWindow):
         mark.set_visible(on)
         mark.set_css_classes(["success"] if working else ["dim-label"])
 
+    def _show_connection(self, link_state, by, streaming):
+        """The sidebar's card: what the tablet in use is doing for this PC, in words and in an icon."""
+        searching = link_state == presence.SEARCHING
+        self.link_spinner.set_visible(searching)
+        self.link_icon.set_visible(not searching)
+        if streaming:
+            text = _("Second screen")
+        elif link_state == presence.CONNECTED:
+            text = _("Connected · {path}").format(path=_(by)) if by else _("Connected")
+        elif searching:
+            text = _("Looking for the tablet…")
+        else:
+            text = _("Not connected")
+        self.where_label.set_label(text)
+        # The search by hand: while the tablet does not answer (a tick says all is well, no button there).
+        self.search_button.set_visible(link_state != presence.CONNECTED and not streaming)
+        if link_state == presence.CONNECTED:
+            self.link_icon.set_from_icon_name("emblem-ok-symbolic")
+            self.link_icon.set_css_classes(["success"])
+            self.link_icon.set_tooltip_text(_("The tablet answers"))
+        else:
+            self.link_icon.set_from_icon_name("network-offline-symbolic")
+            self.link_icon.set_css_classes(["dim-label"])
+            self.link_icon.set_tooltip_text(_("The tablet does not answer") if not searching else "")
+
     def _status(self, tablet):
         title, detail = self.app.status_text()
         state = self.controller.state
         if state == State.IDLE and not self.controller.detail[0]:
-            # Nothing happening: where the tablet is.
-            return _("Ready") if self.app.tablets.addresses(tablet) else _("Not found: open Plus One on the tablet")
+            # Nothing happening: whether the tablet answers.
+            link_state, by = self.app.connection()
+            if link_state == presence.CONNECTED:
+                return _("Connected · {path}").format(path=_(by)) if by else _("Connected")
+            if link_state == presence.DISCONNECTED:
+                return _("Not connected: open Plus One on the tablet")
+            return _("Looking for the tablet…")
         mode = getattr(self.controller, "mode", None)
         by = self.app.connected_by()
         if state == State.STREAMING and mode:
@@ -636,6 +696,7 @@ class Window(Adw.ApplicationWindow):
         SignaturesWindow(self, color, width).present()
 
     def _on_close(self, _window):
+        self.app.devices.watch(False)
         self.app.listeners.remove(self._refresh)
         self.app.window_closed()
         return False

@@ -131,6 +131,17 @@ _IT = {
     "Speakers": "Casse",
     "Tablets": "Tablet",
     "Not found": "Non trovato",
+    "Connected · {path}": "Connesso · {path}",
+    "Looking for the tablet…": "Cerco il tablet…",
+    "Not connected": "Non connesso",
+    "Look for the tablet now": "Cerca il tablet ora",
+    "Asks again on the network, by Bluetooth and by cable": "Chiede di nuovo in rete, via Bluetooth e via cavo",
+    "Restart the link": "Riavvia il collegamento",
+    "The service that holds the connection with the tablet starts again":
+        "Il servizio che tiene la connessione con il tablet riparte",
+    "Not connected: open Plus One on the tablet": "Non connesso: apri Plus One sul tablet",
+    "The tablet answers": "Il tablet risponde",
+    "The tablet does not answer": "Il tablet non risponde",
     "Touch and pen": "Tocco e penna",
     "Fingers and the pen drive the desktop; the pen with pressure and tilt":
         "Dita e penna comandano il desktop; la penna con pressione e inclinazione",

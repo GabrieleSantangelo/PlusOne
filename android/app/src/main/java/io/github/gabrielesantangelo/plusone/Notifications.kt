@@ -23,11 +23,12 @@ object Notifications {
             context.getString(R.string.channel_queue), NotificationManager.IMPORTANCE_LOW))
     }
 
-    fun ready(context: Context): Notification =
+    /** Quiet, always there: whether the PC is connected, looked for, or not there (text), and what the app is for. */
+    fun ready(context: Context, connection: String? = null): Notification =
         Notification.Builder(context, SERVICE)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(context.getString(R.string.ready_title))
-            .setContentText(context.getString(R.string.ready_text))
+            .setContentText(connection ?: context.getString(R.string.ready_text))
             .setContentIntent(PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE))
             .setOngoing(true)

@@ -81,16 +81,20 @@ class MainActivity : AppCompatActivity() {
         CompanionService.instance?.bluetooth?.start()  // Bluetooth, if allowed since the service started
         Jobs.listen(queueChanged)
         io.github.gabrielesantangelo.plusone.link.LinkStatus.listen(pathChanged)
+        io.github.gabrielesantangelo.plusone.link.LinkStatus.listenState(stateChanged)
         refresh()
     }
 
     override fun onPause() {
         Jobs.unlisten(queueChanged)
         io.github.gabrielesantangelo.plusone.link.LinkStatus.unlisten(pathChanged)
+        io.github.gabrielesantangelo.plusone.link.LinkStatus.unlistenState(stateChanged)
         super.onPause()
     }
 
     private val queueChanged: () -> Unit = { refresh() }
+    /** Connected, looked for, or not connected: the card says it (a path in doubt, the search's end). */
+    private val stateChanged: () -> Unit = { refresh() }
     private val pathChanged: (io.github.gabrielesantangelo.plusone.link.LinkStatus.Pc?,
                               io.github.gabrielesantangelo.plusone.link.LinkStatus.Pc?) -> Unit = { before, now ->
         // Its transport alone (TCP moved to QUIC) is not on this screen.
@@ -132,6 +136,13 @@ class MainActivity : AppCompatActivity() {
         // after days idle, and a tablet carried to another network is not found again until the app is opened.
         val unrestricted = getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         section(R.string.heading_ready, listOf(
+            // By hand, when the PC is not found by itself (not for a tablet with no PC paired).
+            Row(row(R.drawable.ic_sync, getString(R.string.search_now), getString(R.string.search_now_text),
+                button(getString(R.string.search), Look.TONAL) { CompanionService.searchNow(this@MainActivity); refresh() })) {
+                CompanionService.searchNow(this@MainActivity); refresh()
+            },
+            Row(row(R.drawable.ic_link_off, getString(R.string.restart_service), getString(R.string.restart_service_text),
+                button(getString(R.string.restart), Look.TONAL) { restartService() })) { restartService() },
             Row(row(R.drawable.ic_ready, getString(R.string.always_ready),
                 getString(if (always.isChecked) R.string.always_on else R.string.always_off), always)) { always.toggle() },
             Row(row(R.drawable.ic_ready, getString(R.string.unrestricted),
@@ -218,17 +229,35 @@ class MainActivity : AppCompatActivity() {
             }))
     }
 
+    /** The service stops and starts again (a PC in a session of it is let go: it asks again), the screen after. */
+    private fun restartService() {
+        CompanionService.restart(this)
+        io.github.gabrielesantangelo.plusone.link.LinkStatus.searchFor()
+        content.postDelayed({ if (!isFinishing) refresh() }, 1500)
+        android.widget.Toast.makeText(this, R.string.restarting_service, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
     /** Ready, and how the PC finds this tablet: the app's whole job in a card. */
     private fun hero() = MaterialCardView(this, null, M.attr.materialCardViewFilledStyle).apply {
         setCardBackgroundColor(themeColor(M.attr.colorPrimaryContainer))
         radius = dp(28f)
         // Connected to a PC over the link's core: to which, and by what (the cable, the Wi-Fi...).
         val pc = io.github.gabrielesantangelo.plusone.link.LinkStatus.current()
+        val connection = io.github.gabrielesantangelo.plusone.link.LinkStatus.connection()
+        val searching = connection == io.github.gabrielesantangelo.plusone.link.Connection.SEARCHING
         addView(LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(20), dp(20), dp(24), dp(20))
-            val heroIcon = if (pc != null) io.github.gabrielesantangelo.plusone.link.LinkStatus.icon(pc.path) else R.drawable.ic_ready
+            val paired = Paired.all(this@MainActivity).isNotEmpty()
+            // Connected: what it is by; looked for: the arrows; paired, with nothing answering: a link crossed out;
+            // not paired yet: ready for the pairing.
+            val heroIcon = when {
+                pc != null && !searching -> io.github.gabrielesantangelo.plusone.link.LinkStatus.icon(pc.path)
+                !paired -> R.drawable.ic_ready
+                searching -> R.drawable.ic_sync
+                else -> R.drawable.ic_link_off
+            }
             addView(icon(heroIcon, M.attr.colorOnPrimary, size = 28).apply {
                 background = surface(androidx.appcompat.R.attr.colorPrimary, dp(28f))
                 setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -239,17 +268,22 @@ class MainActivity : AppCompatActivity() {
                 // Not paired: what to do on the PC. Paired: what this tablet is for, or whom it is connected to.
                 val names = Paired.all(this@MainActivity)
                 val paired = names.isNotEmpty()
-                if (pc != null) {
+                if (pc != null && !searching) {
                     addView(label(getString(R.string.connected_to, LinkServer.readable(names[pc.id] ?: pc.name)),
                         M.attr.textAppearanceTitleLarge, M.attr.colorOnPrimaryContainer))
                     val by = io.github.gabrielesantangelo.plusone.link.LinkStatus.name(this@MainActivity, pc.path, inSentence = true)
                     addView(label(if (pc.path == null) by else getString(R.string.via, by),
                         M.attr.textAppearanceBodyMedium, M.attr.colorOnPrimaryContainer))
-                } else {
-                    addView(label(getString(if (paired) R.string.ready else R.string.not_paired_title),
+                } else if (!paired) {
+                    addView(label(getString(R.string.not_paired_title),
                         M.attr.textAppearanceTitleLarge, M.attr.colorOnPrimaryContainer))
-                    addView(label(if (paired) getString(R.string.status_ready)
-                        else getString(R.string.status_unpaired, CompanionService.deviceName(this@MainActivity)),
+                    addView(label(getString(R.string.status_unpaired, CompanionService.deviceName(this@MainActivity)),
+                        M.attr.textAppearanceBodyMedium, M.attr.colorOnPrimaryContainer))
+                } else {
+                    // Paired: looked for (it connects by itself), or nothing answers (it connects when the PC needs it).
+                    addView(label(getString(if (searching) R.string.searching_title else R.string.disconnected_title),
+                        M.attr.textAppearanceTitleLarge, M.attr.colorOnPrimaryContainer))
+                    addView(label(getString(if (searching) R.string.searching_text else R.string.disconnected_text),
                         M.attr.textAppearanceBodyMedium, M.attr.colorOnPrimaryContainer))
                 }
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))

@@ -1851,6 +1851,8 @@ class Devices:
     """Camera, microphone and speakers, as the settings and the tablet in use say; the devices
     themselves exist only while the tablet answers (presence.py)."""
     presence = None  # presence.Presence, shared by the three
+    watching = False  # a window shows whether the tablet is there: it is probed for that too
+    _devices_wanted = False
 
     def __init__(self, app):
         self.app = app
@@ -1858,7 +1860,7 @@ class Devices:
         self.microphone = Microphone(app)
         self.speakers = Speakers(app)
         self.tablet = None  # the fingerprint of the tablet in use, as last applied
-        self.presence = presence.Presence(self.where, self._presence_changed)
+        self.presence = presence.Presence(self.where, self._presence_changed, on_state=self._state_changed)
         for device in (self.camera, self.microphone, self.speakers):
             device.presence = self.presence
 
@@ -1870,6 +1872,28 @@ class Devices:
     def _presence_changed(self, present):
         for device in (self.camera, self.microphone, self.speakers):
             device.presence_changed(present)
+
+    def _state_changed(self, state):
+        """Connected, searching or disconnected, as the probe says (docs/CONNECTION.md): the windows say it."""
+        changed = getattr(self.app, "connection_changed", None)
+        if changed is not None:
+            changed()
+
+    def connection(self):
+        """presence.CONNECTED, SEARCHING or DISCONNECTED, or None when the tablet is not probed now."""
+        return None if self.presence is None else self.presence.state
+
+    def watch(self, watching):
+        """A window shows whether the tablet is there (True), or none does (False): it is probed
+        for that while one does, besides while a device is on; no window and no device on: nothing
+        runs."""
+        if watching != self.watching:
+            self.watching = watching
+            self._probing()
+
+    def _probing(self):
+        if self.presence is not None:
+            self.presence.want(self.tablet is not None and (self._devices_wanted or self.watching))
 
     def nudge(self):
         """The PC woke, or its network changed (resume.py): the tablet is asked at once, not at the probe's turn."""
@@ -1899,7 +1923,8 @@ class Devices:
             # known to answer until it does.
             if changed:
                 self.presence.retarget()
-            self.presence.want(active is not None and any(on for _device, on in wanted))
+            self._devices_wanted = active is not None and any(on for _device, on in wanted)
+            self._probing()
         for device, on in wanted:
             if on and active is not None:
                 device.enable()

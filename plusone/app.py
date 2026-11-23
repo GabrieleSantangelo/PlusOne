@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -29,6 +30,7 @@ from . import __version__, add_log_handler, i18n, log, once, wifi, write_private
 from .engine import Controller, Settings, State  # noqa: E402
 from .i18n import _  # noqa: E402
 from .resume import LONG_SLEEP, Resume, drop_sessions  # noqa: E402
+from . import presence  # noqa: E402
 from .signing import Signing  # noqa: E402
 from .devices import SPEAKERS_NAME, BluetoothAudio, Devices, make_default_sink  # noqa: E402
 from .link import BleNearby, Discovery, Nearby, Tablets  # noqa: E402
@@ -449,6 +451,28 @@ class PlusOneApp(Adw.Application):
             return "Wi-Fi"  # the link of before goes over the network only
         return by
 
+    def connection(self):
+        """(state, by) of the tablet in use: presence.CONNECTED (it answers: by what, "cable", "Wi-Fi"...),
+        SEARCHING (being looked for) or DISCONNECTED (not there; still tried, ever more seldom), or None (no
+        tablet, or not probed now: no window shows it, no device is on). docs/CONNECTION.md."""
+        tablet = self.tablets.active()
+        if tablet is None:
+            return None, None
+        state = self.controller.state
+        if state == State.STREAMING:
+            return presence.CONNECTED, self.connected_by()
+        probed = self.devices.connection()
+        if probed == presence.CONNECTED:
+            return probed, self.connected_by()
+        if state == State.CONNECTING:
+            return presence.SEARCHING, None  # the second screen's own search: it is looking
+        return probed, None
+
+    def connection_changed(self):
+        """On the main loop: the probe says another state of the tablet (presence.py)."""
+        for listener in list(self.listeners):
+            listener()
+
     def _link_up(self, link):
         """plus-one-link there (again: it may have restarted): our settings to it."""
         try:
@@ -671,6 +695,47 @@ class PlusOneApp(Adw.Application):
             threading.Thread(target=drop, name="plusone-resume", daemon=True).start()
         else:
             rearm()
+
+    def search_now(self):
+        """The user's button: the tablet is looked for now, whatever the waits were. What discovery listed is
+        asked again, the link's sessions (maybe of a network or a state long gone) are let go of, and the probe
+        and the desktop's search begin anew."""
+        log("the tablet is looked for: the user asked")
+        self.discovery.rescan()
+
+        def rearm():
+            self.devices.nudge()
+            self.controller.nudge("the user asked")
+
+        if plusone_link is None:
+            rearm()
+            return
+
+        def drop():
+            drop_sessions()
+            GLib.idle_add(once(rearm))
+        threading.Thread(target=drop, name="plusone-search", daemon=True).start()
+
+    def can_restart_link(self):
+        """Whether plus-one-link is a service of this user's (not in the Flatpak, which has none)."""
+        return not IN_FLATPAK and shutil.which("systemctl") is not None
+
+    def restart_link(self):
+        """The user's button: plus-one-link, the service that holds the link, is restarted (systemd starts it again
+        by its socket); then the tablet is looked for. Its sessions are made again on the way: the displays, the
+        camera and the microphone go on by themselves where they can."""
+        if not self.can_restart_link():
+            return
+        log("plus-one-link is restarted: the user asked")
+
+        def restart():
+            try:
+                subprocess.run(["systemctl", "--user", "restart", "plus-one-link.service"], check=False, timeout=30,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError) as e:
+                log("plus-one-link was not restarted:", repr(e))
+            GLib.idle_add(once(self.search_now))
+        threading.Thread(target=restart, name="plusone-restart-link", daemon=True).start()
 
     def _on_nearby(self):
         self.devices.apply()  # the speakers come and go with the tablet
