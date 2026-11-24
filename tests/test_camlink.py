@@ -297,8 +297,10 @@ class FakeTablet:
         self.sent.append(message)
 
 
-def receiver_with(tail, media=None, chains=None):
+def receiver_with(tail, media=None, chains=None, bounded=False):
     receiver = camlink.LinkReceiver(media, "ab12cd34", tail, (chains if chains is not None else []).append)
+    if not bounded:  # (a stream fed all at once is no late one: the bounds of the delay are tested apart)
+        receiver.flight_max, receiver.lag_max, receiver.lag_ok = 10 ** 6, 10 ** 6, 10 ** 6
     receiver.use_link(FakeTablet())
     return receiver
 
@@ -712,6 +714,7 @@ def test_an_hevc_stream_is_decoded_and_turned_by_the_chain_this_pc_has(monkeypat
                 return Gst.FlowReturn.OK
             pipeline.get_by_name("decoded").connect("new-sample", pulled)
         receiver = camlink.LinkReceiver(None, "ab12cd34", tail, chain, offered=["hevc", "h264"])
+        receiver.flight_max, receiver.lag_max, receiver.lag_ok = 10 ** 6, 10 ** 6, 10 ** 6  # (fed all at once)
         try:
             first = [m for m in messages if PIECE.unpack_from(m)[1] == 0]
             for message in first:  # the key frame beats the answer
@@ -784,5 +787,80 @@ def test_a_level_at_the_limit_is_still_decoded():
     try:
         receiver._piece(whole(0, key=True, captured=0))
         assert source.pushed == [0]
+    finally:
+        receiver.close()
+
+
+# The delay is bounded (a PC under load: the decoder or the reader starved).
+
+def bounded_receiver():
+    receiver = receiver_with("fakesink", bounded=True)
+    clock = [100.0]
+    boot = [10 ** 12]
+    receiver._clock = lambda: clock[0]
+    receiver._boot_ns = lambda: boot[0]
+    receiver._source = LevelSource()
+    return receiver, clock, boot
+
+
+def test_frames_that_came_late_are_dropped_until_a_fresh_key_frame():
+    receiver, clock, boot = bounded_receiver()
+    source = receiver._source
+    try:
+        # Frames as they are made: each arrives 20 ms after it was captured.
+        for n in range(3):
+            boot[0] = 10 ** 12 + n * 33_000_000 + 20_000_000
+            receiver._piece(whole(n, key=n == 0, captured=10 ** 12 + n * 33_000_000))
+            receiver.decoded(source.pushed[-1])  # (decoded at once)
+        assert len(source.pushed) == 3
+        # The PC was starved a second: the next frame is 1.02 s old when it is read.
+        boot[0] = 10 ** 12 + 3 * 33_000_000 + 1_020_000_000
+        receiver._piece(whole(3, captured=10 ** 12 + 3 * 33_000_000))
+        assert len(source.pushed) == 3 and receiver.assembler.needs_keyframe and receiver.asked == 1
+        # Old frames in the backlog, even a key frame among them, are not taken ...
+        boot[0] += 33_000_000
+        receiver._piece(whole(4, key=True, captured=10 ** 12 + 4 * 33_000_000))
+        assert len(source.pushed) == 3
+        # ... a key frame made since is.
+        boot[0] = 10 ** 12 + 5 * 33_000_000 + 1_100_000_000 + 25_000_000
+        receiver._piece(whole(5, key=True, captured=boot[0] - 25_000_000))
+        receiver._piece(whole(6, captured=boot[0] - 25_000_000 + 33_000_000))
+        assert len(source.pushed) == 5
+    finally:
+        receiver.close()
+
+
+def test_the_delays_floor_is_the_least_seen_lately_not_zero():
+    receiver, clock, boot = bounded_receiver()
+    source = receiver._source
+    try:
+        # A path that always takes 300 ms (the clocks' offset, a long way): not a late picture.
+        for n in range(5):
+            boot[0] = 10 ** 12 + n * 33_000_000 + 300_000_000
+            receiver._piece(whole(n, key=n == 0, captured=10 ** 12 + n * 33_000_000))
+            receiver.decoded(source.pushed[-1])
+        assert len(source.pushed) == 5
+    finally:
+        receiver.close()
+
+
+def test_too_many_frames_in_the_decoder_are_dropped_until_a_key_frame():
+    receiver, clock, boot = bounded_receiver()
+    source = receiver._source
+    try:
+        for n in range(camlink.FLIGHT_MAX + 1):  # none of them comes out of the decoder
+            boot[0] = 10 ** 12 + n * 33_000_000
+            receiver._piece(whole(n, key=n == 0, captured=boot[0]))
+        assert len(source.pushed) == camlink.FLIGHT_MAX + 1
+        n = camlink.FLIGHT_MAX + 1
+        boot[0] = 10 ** 12 + n * 33_000_000
+        receiver._piece(whole(n, captured=boot[0]))
+        assert len(source.pushed) == camlink.FLIGHT_MAX + 1 and receiver.assembler.needs_keyframe
+        # It catches up: what was pushed comes out, and the next key frame is decoded.
+        receiver.decoded(source.pushed[-1])
+        clock[0] += 1
+        boot[0] += 33_000_000
+        receiver._piece(whole(n + 1, key=True, captured=boot[0]))
+        assert len(source.pushed) == camlink.FLIGHT_MAX + 2
     finally:
         receiver.close()

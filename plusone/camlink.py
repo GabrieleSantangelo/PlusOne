@@ -46,6 +46,14 @@ MAX_DATAGRAM = 1380  # bytes of data in a piece at most (what the tablet's sende
 MAX_AHEAD = 65536  # frames a number may be after the next expected: more is no numbering of this channel's
 MAX_BYTES = 24_000_000  # bytes held across the pending frames at most: more, and the oldest are given up
 DECODE_BEHIND_BYTES = 2_000_000  # bytes waiting in the decoder's source: more, and frames are dropped until a key frame
+# The picture's delay is bounded, whatever makes it grow (the decoder starved by a PC under load, the reader waiting for
+# the CPU, a burst after a stall): a frame older than LAG_MAX seconds more than the freshest ones have been (the tablet's
+# clock against this PC's, their offset the least seen lately), or more than FLIGHT_MAX frames in the decoder, and the
+# frames are dropped until a key frame; one resumes only if it is no older than LAG_OK.
+LAG_MAX = 0.5
+LAG_OK = 0.25
+FLIGHT_MAX = 10  # frames pushed into the decoder and not out of it yet
+LAG_WINDOW = 20.0  # seconds: the least delay seen is of this window and the one before
 READ_TICK = 0.05  # seconds the reader waits for a message while a frame is held (FrameAssembler.tick)
 IDLE_TICK = 0.2  # ... and otherwise, before it looks whether it is wanted still
 
@@ -244,6 +252,11 @@ class LinkReceiver:
         self._base = None  # the first frame's capture time: this session's zero
         self._said = False
         self._behind = False  # frames are being dropped for a decoder that is behind (said once each time)
+        self._boot_ns = lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME)  # (tests set it)
+        self.lag_max, self.lag_ok, self.flight_max = LAG_MAX, LAG_OK, FLIGHT_MAX  # (and these)
+        self._lag_cur = self._lag_prev = None  # the least (this PC's boot clock - the frame's capture) of the window
+        self._lag_epoch = float("-inf")
+        self._flight = collections.OrderedDict()  # pts -> when it was pushed, until it comes out of the decoder
         self.broken = None
         if media is not None:
             media.register(use, self)
@@ -389,9 +402,26 @@ class LinkReceiver:
             taps.clear()
 
     def decoded(self, pts):
-        """A decoded frame (its pts is the one `_decode` gave): its age, when measured."""
+        """A decoded frame (its pts is the one `_decode` gave): it and the ones before it are out of the decoder;
+        and its age, when measured."""
+        with self._lock:
+            while self._flight and next(iter(self._flight)) <= pts:
+                self._flight.popitem(last=False)
         if "PLUSONE_CAMERA_AGE" in os.environ and self._base is not None:
             self._tap("decoded", self._age(self._base + pts))
+
+    def _lag(self, frame):
+        """Seconds this frame is later than the freshest frames lately were: its age by the tablet's boot clock
+        against this PC's, less the least of that seen in the last LAG_WINDOW seconds (the clocks' own offset
+        and the path's shortest time)."""
+        raw = self._boot_ns() - frame.captured
+        now = self._clock()
+        if now - self._lag_epoch >= LAG_WINDOW:
+            self._lag_prev, self._lag_cur, self._lag_epoch = self._lag_cur, raw, now
+        else:
+            self._lag_cur = min(self._lag_cur, raw)
+        least = min(v for v in (self._lag_prev, self._lag_cur) if v is not None)
+        return (raw - least) / 1e9
 
     def _decode(self, frame):
         if self._base is None:
@@ -406,11 +436,15 @@ class LinkReceiver:
                 self._early.append(buffer)
                 return
             source = self._source
-        if source.get_property("current-level-bytes") > DECODE_BEHIND_BYTES:
-            # The decoder does not keep up (the source's queue has no limit of its own): what is
-            # queued is old already. Dropped, not pushed; the next one decoded is a key frame, so no
-            # picture is built on the frames that are gone, and one is asked for (at most as often
-            # as ASK_MIN allows).
+        lag = self._lag(frame)
+        with self._lock:
+            in_flight = len(self._flight)
+        # Behind: the decoder does not keep up (the source's queue has no limit of its own), or the frames came
+        # late (the reader or the link waited): what is queued is old already. Dropped, not pushed; the next one
+        # decoded is a key frame, so no picture is built on the frames that are gone, and one is asked for (at
+        # most as often as ASK_MIN allows). After a drop only a fresh key frame is taken.
+        if (source.get_property("current-level-bytes") > DECODE_BEHIND_BYTES or in_flight > self.flight_max
+                or lag > (self.lag_ok if self._behind else self.lag_max)):
             self.assembler.lose_sync()
             self.request_key_frame()
             if not self._behind:
@@ -418,6 +452,10 @@ class LinkReceiver:
                 log("camera: the decoder is behind: frames dropped until a key frame")
             return
         self._behind = False
+        with self._lock:
+            self._flight[buffer.pts] = self._clock()
+            while len(self._flight) > 4 * FLIGHT_MAX:  # (frames the decoder dropped, never shown)
+                self._flight.popitem(last=False)
         if source.emit("push-buffer", buffer) != Gst.FlowReturn.OK and not self._closed and not self._said:
             self._said = True
             log("camera: the decoder takes nothing more")

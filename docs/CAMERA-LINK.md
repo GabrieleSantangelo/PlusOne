@@ -126,6 +126,11 @@ takes off (docs/LINK.md, `session/grouped.rs`):
   does not come, besides the existing growing wait of the picture's watchdog).
   A whole key frame resyncs at once: older frames still incomplete are of no use
   and are given up, the key frame and what follows are decoded.
+- **The picture's delay is bounded**, whatever grows it (the decoder or the reader starved by a PC under load, a
+  burst after a stall): a frame later than the freshest ones lately by more than `LAG_MAX` (0.5 s: its age by the
+  tablet's boot clock against this PC's, less the least seen in the last 20 s), or more than `FLIGHT_MAX` (10) frames
+  in the decoder, and frames are dropped until a key frame (asked for), taken only if no older than `LAG_OK`
+  (0.25 s). The picture waits (the last one stays) and comes back live, not seconds late.
 - Until the first key frame nothing is decoded. The webcam keeps showing the last
   picture while frames are missing (`FREEZE_MAX`), as it does now.
 - The decoder is the answer's codec's (H.264: `h264_decoder()`'s or the GPU's; H.265:

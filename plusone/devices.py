@@ -1135,8 +1135,8 @@ class Camera(Device):
     def _decoded_frame(self, sink):
         # The writer's own time on it (do-timestamp), not the session's.
         source = sink.emit("pull-sample").get_buffer()
-        if self._link_session is not None and "PLUSONE_CAMERA_AGE" in os.environ:
-            self._link_session.decoded(source.pts)  # (a measure of the delay, off unless asked)
+        if self._link_session is not None:
+            self._link_session.decoded(source.pts)  # (the frames in the decoder, counted; and the delay, when asked)
         # Into memory of its own, here, on the decoder's thread: what the GPU decodes into is the
         # GPU driver's, and the writers (another thread, a queue of two, the picture kept for a stall)
         # read it later, while the session's pipeline may be taken down: Intel's driver went down
