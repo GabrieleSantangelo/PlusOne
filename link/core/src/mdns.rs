@@ -5,11 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::time::{Duration, Instant};
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+const GROUP6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 const PORT: u16 = 5353;
 const PTR: u16 = 12;
 const TXT: u16 = 16;
@@ -76,8 +77,11 @@ fn interfaces() -> Vec<Ipv4Addr> {
     while !at.is_null() {
         let entry = unsafe { &*at };
         let flags = entry.ifa_flags as libc::c_int;
+        // Not this machine's own virtual ones (containers' bridges: dozens of them, where a socket may join
+        // 20 groups only, and nobody there to answer).
         if !entry.ifa_addr.is_null() && unsafe { (*entry.ifa_addr).sa_family } as libc::c_int == libc::AF_INET
-            && flags & libc::IFF_UP != 0 && flags & libc::IFF_MULTICAST != 0 && flags & libc::IFF_LOOPBACK == 0 {
+            && flags & libc::IFF_UP != 0 && flags & libc::IFF_MULTICAST != 0 && flags & libc::IFF_LOOPBACK == 0
+            && !crate::sys::virtual_interface(&interface_name(entry)) {
             let address = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
             found.push(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
         }
@@ -85,6 +89,63 @@ fn interfaces() -> Vec<Ipv4Addr> {
     }
     unsafe { libc::freeifaddrs(list) };
     found
+}
+
+fn interface_name(entry: &libc::ifaddrs) -> String {
+    if entry.ifa_name.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy().into_owned()
+    }
+}
+
+/// The indexes of the interfaces up, with multicast, with an IPv6 address, not loopback nor virtual.
+fn interfaces6() -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return found;
+    }
+    let mut at = list;
+    while !at.is_null() {
+        let entry = unsafe { &*at };
+        let flags = entry.ifa_flags as libc::c_int;
+        if !entry.ifa_addr.is_null() && unsafe { (*entry.ifa_addr).sa_family } as libc::c_int == libc::AF_INET6
+            && flags & libc::IFF_UP != 0 && flags & libc::IFF_MULTICAST != 0 && flags & libc::IFF_LOOPBACK == 0
+            && !crate::sys::virtual_interface(&interface_name(entry)) {
+            if let Ok(name) = std::ffi::CString::new(interface_name(entry)) {
+                let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+                if index != 0 && !found.contains(&index) {
+                    found.push(index);
+                }
+            }
+        }
+        at = entry.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+/// The IPv6 side of the same: a network where the responder answers IPv6 queries and not IPv4 ones (a phone's
+/// hotspot, a router that filters one) is found by this one; Avahi asks both.
+fn socket6() -> io::Result<UdpSocket> {
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+    crate::sys::set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+    crate::sys::set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1);
+    crate::sys::set_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1);
+    let mut address: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    address.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+    address.sin6_port = PORT.to_be();
+    if unsafe { libc::bind(fd, &address as *const libc::sockaddr_in6 as *const libc::sockaddr,
+                           std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    crate::sys::set_int(fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS, 255);
+    Ok(socket)
 }
 
 fn socket() -> io::Result<UdpSocket> {
@@ -128,6 +189,14 @@ pub fn browse(service: &str, wait: Duration, stop: impl Fn(&Found) -> bool) -> i
     for interface in &interfaces {
         let _ = socket.join_multicast_v4(&GROUP, interface);
     }
+    // IPv6 too, if there is any (not being there is no failure: IPv4 alone as before).
+    let indexes = interfaces6();
+    let socket6 = if indexes.is_empty() { None } else { socket6().ok() };
+    if let Some(socket6) = &socket6 {
+        for index in &indexes {
+            let _ = socket6.join_multicast_v6(&GROUP6, *index);
+        }
+    }
     let message = query(service);
     let ask = || {
         for interface in &interfaces {
@@ -138,6 +207,17 @@ pub fn browse(service: &str, wait: Duration, stop: impl Fn(&Found) -> bool) -> i
             }
             let _ = socket.send_to(&message, SocketAddrV4::new(GROUP, PORT));
         }
+        if let Some(socket6) = &socket6 {
+            for index in &indexes {
+                let value = *index as libc::c_uint;
+                unsafe {
+                    libc::setsockopt(socket6.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF,
+                                     &value as *const libc::c_uint as *const libc::c_void,
+                                     std::mem::size_of::<libc::c_uint>() as libc::socklen_t);
+                }
+                let _ = socket6.send_to(&message, SocketAddrV6::new(GROUP6, PORT, 0, *index));
+            }
+        }
     };
     let started = Instant::now();
     // Asked again a little later: a first query can go unheard.
@@ -147,19 +227,35 @@ pub fn browse(service: &str, wait: Duration, stop: impl Fn(&Found) -> bool) -> i
     let mut records = Records::new(service);
     let mut found: Vec<Found> = Vec::new();
     let mut buf = [0u8; 9000];
+    let mut polled = vec![libc::pollfd { fd, events: libc::POLLIN, revents: 0 }];
+    if let Some(socket6) = &socket6 {
+        polled.push(libc::pollfd { fd: socket6.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+    }
     while started.elapsed() < wait {
         if next.is_some_and(|at| started.elapsed() >= at) {
             ask();
             next = again.next();
         }
-        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-        let Ok((length, from)) = socket.recv_from(&mut buf) else { continue };
-        let Some(changed) = records.read(&buf[..length]) else { continue };
-        for item in records.found(changed, from) {
-            let done = stop(&item);
-            found.push(item);
-            if done {
-                return Ok(found);
+        for entry in polled.iter_mut() {
+            entry.revents = 0;
+        }
+        if unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, 100) } <= 0 {
+            continue;
+        }
+        for (i, entry) in polled.iter().enumerate() {
+            if entry.revents & libc::POLLIN == 0 {
+                continue;
+            }
+            let ready = if i == 0 { &socket } else { socket6.as_ref().unwrap_or(&socket) };
+            let _ = ready.set_nonblocking(true);
+            let Ok((length, from)) = ready.recv_from(&mut buf) else { continue };
+            let Some(changed) = records.read(&buf[..length]) else { continue };
+            for item in records.found(changed, from) {
+                let done = stop(&item);
+                found.push(item);
+                if done {
+                    return Ok(found);
+                }
             }
         }
     }

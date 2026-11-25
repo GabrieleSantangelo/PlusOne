@@ -203,7 +203,7 @@ def _waking():
     from plusone import app
     told = []
     fake = types.SimpleNamespace(
-        discovery=types.SimpleNamespace(rescan=lambda: told.append("rescan")),
+        discovery=types.SimpleNamespace(rescan=lambda: told.append("rescan")), _rescan_until_seen=lambda: None,
         devices=types.SimpleNamespace(nudge=lambda: told.append("probe")),
         controller=types.SimpleNamespace(nudge=lambda why: told.append(("desktop", why))))
     return app, fake, told
@@ -248,10 +248,11 @@ def test_a_tablet_seen_on_the_network_hurries_what_looks_for_it():
         devices=types.SimpleNamespace(apply=lambda: told.append("apply"), sighted=lambda: told.append("probe")),
         tablets=types.SimpleNamespace(active=lambda: tablet, addresses=lambda t: seen[0]),
         controller=types.SimpleNamespace(sighted=lambda: told.append("desktop")),
+        _dial_link=lambda: told.append("dial"),
         _emit_properties=lambda: None, listeners=[],
         tablet_updates=types.SimpleNamespace(check=lambda: None))
     app.PlusOneApp._on_nearby(fake)
-    assert told == ["apply", "desktop", "probe"]
+    assert told == ["apply", "desktop", "probe", "dial"]
     del told[:]
     seen[0] = []  # (gone from the network: nothing to hurry)
     app.PlusOneApp._on_nearby(fake)

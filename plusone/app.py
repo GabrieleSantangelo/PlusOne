@@ -279,6 +279,7 @@ class PlusOneApp(Adw.Application):
         self._device_states = {}  # the camera's, the microphone's and the speakers', as last notified
         self.devices = Devices(self)
         self.mirror = Mirror(self)  # the tablet may ask to see this screen, if the user allows it
+        self._dialed = {}  # host -> when plus-one-link was last told to make a session there (_dial_link)
         self.started = False  # do_startup ran: the Plus One running, not a second one of a moment
 
     # -- GApplication ------------------------------------------------------
@@ -693,6 +694,7 @@ class PlusOneApp(Adw.Application):
         network before) is let go of, and then the probe of the tablet and the desktop's search begin anew."""
         why = "the PC woke" if "resume" in reasons else "the network changed"
         self.discovery.rescan()
+        self._rescan_until_seen()
 
         def rearm():
             self.devices.nudge()
@@ -717,8 +719,8 @@ class PlusOneApp(Adw.Application):
             self.devices.nudge()
             self.controller.nudge("the user asked")
 
-        if plusone_link is None:
-            rearm()
+        if plusone_link is None or self.devices.connection() == presence.CONNECTED:
+            rearm()  # it answers: what works is left as it is (the sessions are not dropped)
             return
 
         def drop():
@@ -783,12 +785,54 @@ class PlusOneApp(Adw.Application):
             GLib.idle_add(once(self.search_now))
         threading.Thread(target=restart, name="plusone-restart-link", daemon=True).start()
 
+    # Asked again after a wake or a change of network, until the tablet is heard: the first questions may be
+    # asked before the Wi-Fi is up, or while the tablet's radio sleeps (it listens for multicast now and then).
+    RESCAN_AT = (3, 6, 12, 24, 48)
+
+    def _rescan_until_seen(self, step=0):
+        def again(step):
+            tablet = self.tablets.active()
+            if tablet is None or self.tablets.addresses(tablet):
+                return False
+            self.discovery.rescan()
+            if step + 1 < len(self.RESCAN_AT):
+                GLib.timeout_add_seconds(self.RESCAN_AT[step + 1], again, step + 1)
+            return False
+        GLib.timeout_add_seconds(self.RESCAN_AT[step], again, step)
+
+    LINK_PORT = 47101  # where the tablet's link listens (its app asks for it first, CompanionService.LINK_PORT)
+
+    def _dial_link(self):
+        """The tablet's app is seen at an address (Avahi hears the tablet's own announcements, which the daemon's
+        browse of a moment may miss): plus-one-link makes a session there at once, unless it has one."""
+        tablet = self.tablets.active()
+        if tablet is None or plusone_link is None:
+            return
+        found = self.tablets.addresses(tablet)
+        host = next((t[0] for t in found if len(t) == 2 and isinstance(t[1], int)), None)
+        now = time.monotonic()
+        if host is None or (self._dialed.get(host, -1e9) > now - 15.0):
+            return
+        self._dialed[host] = now
+
+        def dial():
+            try:
+                with plusone_link.Link() as link:
+                    if any(d["id"].startswith(tablet.app_id) and d.get("connected") for d in link.devices()):
+                        return
+                    link.connect(address=f"{host}:{self.LINK_PORT}", timeout=5.0)
+                    log(f"link: a session with the tablet at {host}")
+            except Exception as e:  # noqa: BLE001 - the daemon's own search goes on
+                log("link: no session at", host, repr(e))
+        threading.Thread(target=dial, name="plusone-dial", daemon=True).start()
+
     def _on_nearby(self):
         self.devices.apply()  # the speakers come and go with the tablet
         active = self.tablets.active()
         if active is not None and self.tablets.addresses(active):
             self.controller.sighted()  # a tablet looked for is on the network: now, not at its turn
             self.devices.sighted()
+            self._dial_link()
         self._emit_properties()
         for listener in list(self.listeners):
             listener()
