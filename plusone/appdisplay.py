@@ -121,6 +121,14 @@ PACKET_EXTRA = 80
 # LATE, DATAGRAM_SEND_BUFFER); of the budget as told, TOLD (told past 10 %
 # of a move: the rate may be that much under it).
 LATE = 0.1
+# A keyframe on groups (plusone_link.VIDEO: each frame a QUIC stream) is not
+# dropped LATE after it began, as a datagram is: groups.rs gives it as long
+# as its bytes take and two round trips, a second at most. Reckoned at this
+# much of the budget: keyframes 3 to 10 times VBV_FRAMES (Intel's encoders
+# leave cpb-size be), at 100 ms none fitted at any bitrate and every one cut
+# the bitrate down to MIN_KBPS (a blocky desktop for seconds); under the
+# tablet's LagBound LAG_MAX (0.5 s), which would take it for late.
+KEY_GROUP_TIME = 0.3
 LINK_ROOM = 512 << 10
 TOLD = 0.9
 # A frame bigger than all that goes once no more than this waits before it
@@ -1277,11 +1285,18 @@ class AppStreamer:
         """Whether a frame of size goes to the link whole: none of it late."""
         return not budget or queued + size <= self._holds(budget) or queued <= ALONE
 
+    def _key_holds(self, budget):
+        """What the link holds of a keyframe (bytes), on a path with a
+        budget (kbit/s): on groups KEY_GROUP_TIME of it, else as a frame."""
+        if getattr(self.channel, "grouped", False):
+            return min(budget * 125 * KEY_GROUP_TIME, LINK_ROOM) * TOLD
+        return self._holds(budget)
+
     def _key_fits(self, size, queued, budget, kbps):
         """Whether a keyframe of size, at kbps, goes to the link whole: all of
         it within what the link holds behind what waits; alone (ALONE) only
         at MIN_KBPS, where none can be made smaller."""
-        return not budget or queued + size <= self._holds(budget) or kbps <= MIN_KBPS and queued <= ALONE
+        return not budget or queued + size <= self._key_holds(budget) or kbps <= MIN_KBPS and queued <= ALONE
 
     def _key_worth(self, kbps, now):
         """A keyframe at kbps as reckoned, in average frames at it (bytes on
@@ -1295,7 +1310,7 @@ class AppStreamer:
         (_key_worth), fits in what the link holds with ALONE waiting before
         it (kbit/s). The reckoning gets lighter past each keyframe made's
         bitrate over KEY_NEAR: each stretch between those, at its top."""
-        room = (self._holds(budget) - ALONE) * self.fps / 125
+        room = (self._key_holds(budget) - ALONE) * self.fps / 125
         edges = sorted({made / KEY_NEAR for _worth, made, at in list(self._key_worths)
                         if now - at <= KEY_AGE and made / KEY_NEAR < kbps})
         best, low = 0, 0

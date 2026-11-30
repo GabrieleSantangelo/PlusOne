@@ -1579,3 +1579,24 @@ def test_an_app_that_never_answers_an_ack_is_not_lost_nor_asked_for_ever(monkeyp
     display, packets, reply = watched(FakeControl(answer=0), monkeypatch, seconds=0.8)
     display._run_over_the_link(packets, reply)  # (to stop(): no TabletSilent)
     assert len([m for m in packets.control.sent if m.get("type") == "ack"]) == 3
+
+
+def test_on_groups_a_keyframe_that_takes_more_than_late_is_sent_and_the_bitrate_stays(monkeypatch):
+    # Live, 1 December: on groups the reckoning at 100 ms (a datagram's LATE)
+    # had no keyframe fit at any bitrate, and each one cut the desktop's bitrate
+    # down to MIN_KBPS. groups.rs gives a keyframe its bytes' time: 300 ms of
+    # the budget is what it is reckoned at there (212 KB: 375 KB fit at 10 Mbit/s).
+    streamer, link, clock, made, said = keyframe_streamer(monkeypatch)
+    link.grouped = True
+    streamer._out(bytes(frames_worth(streamer, 12)), True, 0)
+    assert link.sent and streamer.dropped == {} and not streamer._broken
+    assert streamer.kbps == streamer.rate.kbps == 8500
+    assert not any("to fit in what the link holds" in line for line in said)
+    # Past what 300 ms hold, still not sent, and its bitrate reckoned lower
+    # (a keyframe of 30 frames: 530 KB).
+    streamer._out(bytes(frames_worth(streamer, 30)), True, 0)
+    assert streamer.dropped == {"late": 1}
+    assert streamer._key_kbps(10000, 8500, clock.now) < 8500
+    # Off groups (datagrams), 100 ms as before: the 12 frames' keyframe does not fit.
+    link.grouped = False
+    assert streamer._key_kbps(10000, 8500, clock.now) < 4500
