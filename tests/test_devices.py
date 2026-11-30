@@ -1794,6 +1794,7 @@ def test_a_resume_or_a_sighting_asks_the_tablet_at_once_not_at_the_probes_turn()
     group.nudge()
     group.sighted()
 
+
 def test_no_tablet_in_use_disconnects_no_bluetooth_audio(tmp_path, monkeypatch):
     # None would match a device that has no name at all.
     device = "/org/bluez/hci0/dev_AA"
