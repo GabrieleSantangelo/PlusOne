@@ -1804,3 +1804,21 @@ def test_no_tablet_in_use_disconnects_no_bluetooth_audio(tmp_path, monkeypatch):
     monkeypatch.setattr(devices, "_bluez_call", lambda path, method, uuid: calls.append((path, method, uuid)))
     devices.BluetoothAudio(lambda: None)._check()
     assert calls == []
+
+
+def test_bluetooth_audio_is_looked_at_on_bluez_events_not_on_a_timer(tmp_path, monkeypatch):
+    monkeypatch.setattr(devices.BluetoothAudio, "STATE", str(tmp_path / "bluetooth-audio.json"))
+    audio = devices.BluetoothAudio(lambda: "Tab")
+    looked = []
+    monkeypatch.setattr(audio, "_check", lambda: looked.append(1))
+    # A device's RSSI moving during a scan is nothing; its connection is.
+    audio._changed(None, None, None, None, None, GLib.Variant("(sa{sv}as)", ("org.bluez.Device1", {"RSSI": GLib.Variant("n", -60)}, [])))
+    audio._added(None, None, None, None, None, GLib.Variant("(oa{sa{sv}})", ("/org/bluez/hci0/dev_AA", {"org.bluez.Battery1": {}})))
+    assert audio._soon is None
+    audio._changed(None, None, None, None, None, GLib.Variant("(sa{sv}as)", ("org.bluez.Device1", {"Connected": GLib.Variant("b", True)}, [])))
+    audio._added(None, None, None, None, None, GLib.Variant("(oa{sa{sv}})", ("/org/bluez/hci0/dev_AA/sep1/fd0", {"org.bluez.MediaTransport1": {}})))
+    assert audio._soon is not None  # one look for both, a moment later
+    assert looked == []
+    audio._looked()
+    assert looked == [1] and audio._soon is None
+    audio.release()

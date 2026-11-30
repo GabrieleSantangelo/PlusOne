@@ -1554,33 +1554,71 @@ class BluetoothAudio:
     Bluetooth goes: BlueZ disconnects the tablet's A2DP source, and Android
     plays on its own speaker again (PipeWire's card profile "off" was not
     enough: the A2DP link stayed, Android kept sending on it, and the PC
-    dropped it: nothing heard at all). Every CHECK while the speakers are
-    on; connected again when they go, and at the next start after a crash
-    (STATE)."""
+    dropped it: nothing heard at all). Looked at when BlueZ says a device
+    connected or an audio transport came, while the speakers are on (no
+    timer: nothing wakes while Bluetooth does nothing); connected again when
+    they go, and at the next start after a crash (STATE)."""
 
-    CHECK = 5  # seconds
+    SETTLE = 300  # ms: the events of one connection come together, looked at once
     A2DP_SOURCE = "0000110a-0000-1000-8000-00805f9b34fb"  # the tablet's role: it sends
     STATE = os.path.join(GLib.get_user_state_dir(), "plus-one", "bluetooth-audio.json")
 
     def __init__(self, tablet_name):
         self.tablet_name = tablet_name  # () -> the tablet in use's name (its Bluetooth one), or None
-        self._timer = None
+        self._bus = None
+        self._subscriptions = []
+        self._soon = None
 
     def hold(self):
-        if self._timer is None:
+        """Watched from now; looked at now too (the tablet in use may be another since)."""
+        if self._subscriptions:
             self._check()
-            self._timer = GLib.timeout_add_seconds(self.CHECK, self._check)
+            return
+        try:
+            self._bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except GLib.Error as e:
+            log(f"speakers: Bluetooth not watched: {e.message}")
+            self._bus = None
+        if self._bus is not None:
+            # A device connecting (its "Connected" changes), or an audio
+            # transport made: the only ways its A2DP comes up.
+            self._subscriptions = [
+                self._bus.signal_subscribe("org.bluez", "org.freedesktop.DBus.Properties", "PropertiesChanged", None,
+                                           "org.bluez.Device1", Gio.DBusSignalFlags.NONE, self._changed),
+                self._bus.signal_subscribe("org.bluez", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", None,
+                                           None, Gio.DBusSignalFlags.NONE, self._added)]
+        self._check()
 
     def release(self):
-        if self._timer is not None:
-            GLib.source_remove(self._timer)
-            self._timer = None
+        if self._soon is not None:
+            GLib.source_remove(self._soon)
+            self._soon = None
+        for subscription in self._subscriptions:
+            self._bus.signal_unsubscribe(subscription)
+        self._subscriptions, self._bus = [], None
         self.restore()
+
+    def _changed(self, _bus, _sender, _path, _interface, _signal, parameters):
+        if "Connected" in parameters.unpack()[1]:
+            self._later()
+
+    def _added(self, _bus, _sender, _path, _interface, _signal, parameters):
+        if "org.bluez.MediaTransport1" in parameters.unpack()[1]:
+            self._later()
+
+    def _later(self):
+        if self._soon is None:
+            self._soon = GLib.timeout_add(self.SETTLE, self._looked)
+
+    def _looked(self):
+        self._soon = None
+        self._check()
+        return False
 
     def _check(self):
         name = self.tablet_name()
         if not name:
-            return True  # no tablet in use: no device to match (None would match one with no name)
+            return  # no tablet in use: no device to match (None would match one with no name)
         objects = _bluez_objects()
         for path, interfaces in objects.items():
             device = interfaces.get("org.bluez.Device1")
@@ -1592,7 +1630,6 @@ class BluetoothAudio:
             self._save(path)
             log(f"speakers: {name}'s own Bluetooth audio disconnected: no sound round and round")
             _bluez_call(path, "DisconnectProfile", self.A2DP_SOURCE)
-        return True
 
     @classmethod
     def restore(cls):
