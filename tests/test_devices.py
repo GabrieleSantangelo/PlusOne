@@ -1793,3 +1793,14 @@ def test_a_resume_or_a_sighting_asks_the_tablet_at_once_not_at_the_probes_turn()
     group.presence = None
     group.nudge()
     group.sighted()
+
+def test_no_tablet_in_use_disconnects_no_bluetooth_audio(tmp_path, monkeypatch):
+    # None would match a device that has no name at all.
+    device = "/org/bluez/hci0/dev_AA"
+    objects = {device: {"org.bluez.Device1": {"Connected": True}}, device + "/sep1/fd0": {"org.bluez.MediaTransport1": {}}}
+    calls = []
+    monkeypatch.setattr(devices.BluetoothAudio, "STATE", str(tmp_path / "bluetooth-audio.json"))
+    monkeypatch.setattr(devices, "_bluez_objects", lambda: objects)
+    monkeypatch.setattr(devices, "_bluez_call", lambda path, method, uuid: calls.append((path, method, uuid)))
+    devices.BluetoothAudio(lambda: None)._check()
+    assert calls == []

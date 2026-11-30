@@ -1579,6 +1579,8 @@ class BluetoothAudio:
 
     def _check(self):
         name = self.tablet_name()
+        if not name:
+            return True  # no tablet in use: no device to match (None would match one with no name)
         objects = _bluez_objects()
         for path, interfaces in objects.items():
             device = interfaces.get("org.bluez.Device1")
