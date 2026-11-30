@@ -138,6 +138,7 @@ class DisplaySession(private val packets: Packets, private val hevc: Boolean = f
     private var newest = -1          // the newest frame given to the decoder, or given up
     @Volatile private var needKeyframe = true  // until one comes, the others cannot be decoded
     private var askedAt = 0L
+    private val lag = LagBound()  // the delay bounded: video()
 
     // Measured: when each frame was captured and its first packet came, until it is decoded.
     // Under its own lock: the decoder's callbacks must never wait for
@@ -317,6 +318,18 @@ class DisplaySession(private val packets: Packets, private val hevc: Boolean = f
             askKeyframe()
             return
         }
+        // Behind (the frames came late, or the decoder has too many): this one
+        // is not decoded, nor the next until a fresh key frame, asked for.
+        val now = System.nanoTime()
+        val age = if (offsetAt != 0L) synchronized(timing) { now + offset - frame.captured } else null
+        val inFlight = synchronized(timing) { timing.size }
+        if (!lag.admit(age, now, inFlight)) {
+            if (!needKeyframe) Log.i(CompanionService.TAG, "display: behind, frames dropped until a key frame")
+            synchronized(timing) { lost++ }
+            needKeyframe = true
+            askKeyframe()
+            return
+        }
         if (decode(frame, number)) needKeyframe = false else {
             synchronized(timing) { lost++ }
             needKeyframe = true
@@ -351,8 +364,9 @@ class DisplaySession(private val packets: Packets, private val hevc: Boolean = f
         restarts = 0
         if (offsetAt != 0L) captureToDecoded += ((nanos + offset - captured) / 100_000).toInt()
         firstToDecoded += ((nanos - first) / 100_000).toInt()
-        // Frames that never come out (dropped by the decoder) do not pile up.
-        if (timing.size > 64) timing.keys.filter { it < frame }.forEach { timing.remove(it) }
+        // The decoder gives frames in order: the ones before this are out, or
+        // dropped by it, and are not in it any more (the delay's bound counts them).
+        timing.keys.filter { it < frame }.forEach { timing.remove(it) }
     }
 
     private fun askKeyframe() {
