@@ -20,3 +20,5 @@ link/fuzz/target/
 link/fuzz/corpus/
 link/fuzz/artifacts/
 link/fuzz/coverage/
+rust/target/
+link/target-dev/
