@@ -11,12 +11,15 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HELLO: &str = "PLUSONE-RELAY-1 ";
 const PAIRED: &[u8] = b"PAIRED\n";
 /// A side waits this long for the other.
 const WAIT: Duration = Duration::from_secs(30);
+/// Sides kept waiting for the other, at most: anyone can dial a relay and say
+/// any rendezvous, and a side whose other never comes is let go after WAIT.
+const MOST_WAITING: usize = 256;
 
 /// The rendezvous of two devices (their fingerprints, in either order).
 pub fn rendezvous(one: &str, other: &str) -> String {
@@ -43,7 +46,7 @@ pub fn dial(address: SocketAddr, rendezvous: &str, timeout: Duration) -> io::Res
 
 /// A relay on listener: pairs and copies, each pair on threads of its own.
 pub fn serve(listener: TcpListener) {
-    let waiting: Arc<Mutex<HashMap<String, TcpStream>>> = Arc::default();
+    let waiting: Arc<Mutex<HashMap<String, (Instant, TcpStream)>>> = Arc::default();
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let waiting = waiting.clone();
@@ -58,12 +61,27 @@ pub fn serve(listener: TcpListener) {
                 return;
             };
             let _ = stream.set_read_timeout(None);
-            let other = waiting.lock().unwrap().remove(&id);
-            match other {
-                Some(other) => join(other, stream),
-                None => {
-                    waiting.lock().unwrap().insert(id, stream);
+            let other = {
+                let mut waiting = waiting.lock().unwrap();
+                // A side its dialer gave up on (WAIT) is no one to join.
+                waiting.retain(|_, (since, side)| {
+                    let fresh = since.elapsed() < WAIT;
+                    if !fresh {
+                        let _ = side.shutdown(Shutdown::Both);
+                    }
+                    fresh
+                });
+                match waiting.remove(&id) {
+                    Some((_, other)) => Some(other),
+                    None if waiting.len() < MOST_WAITING => {
+                        waiting.insert(id, (Instant::now(), stream));
+                        return;
+                    }
+                    None => None,  // full: this one is let go (dropped)
                 }
+            };
+            if let Some(other) = other {
+                join(other, stream);
             }
         });
     }
