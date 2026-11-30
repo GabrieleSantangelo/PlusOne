@@ -45,9 +45,10 @@ class DisplaySessionTest {
             .putShort(index.toShort()).putShort(count.toShort()).putLong(0).array()
 
     /** The frames being put together once the session has read all of bodies. */
-    private fun waitingAfter(bodies: List<ByteArray>): Int {
+    private fun waitingAfter(bodies: List<ByteArray>, shown: Boolean = true): Int {
         val packets = FromPc(bodies)
         val session = DisplaySession(packets).also { session = it }
+        if (!shown) session.show(false)  // hidden: no stats each second, which count lost from 0 again
         session.start()
         assertTrue("the receiving thread ended: ${uncaught.peek()}", packets.read.await(20, TimeUnit.SECONDS))
         assertNull(uncaught.peek())
@@ -80,5 +81,26 @@ class DisplaySessionTest {
     fun aFrameWholeAfterOnesGivenUpIsStillPutTogether() {
         val never = (1..1000).map { video(it, 0, 2) }
         assertEquals(0, waitingAfter(never + video(1001, 0, 1)))
+    }
+
+    /** The frames counted lost once the session has read all of bodies. */
+    private fun lostAfter(bodies: List<ByteArray>): Int {
+        waitingAfter(bodies, shown = false)
+        val lost = DisplaySession::class.java.getDeclaredField("lost").apply { isAccessible = true }
+        return lost.getInt(session)
+    }
+
+    @Test
+    fun aFrameOfWhichNothingCameIsLostNotDecodedThrough() {
+        // Frame 3 given up by the PC before any of it came: 4 is not made against what is shown.
+        assertEquals(1, lostAfter(listOf(video(1, 0, 1), video(2, 0, 1), video(4, 0, 1))))
+    }
+
+    @Test
+    fun framesOneAfterTheOtherLoseNone() {
+        assertEquals(0, lostAfter((1..5).map { video(it, 0, 1) }))
+        session?.stop()
+        // Part of 3 came: lost once, not twice.
+        assertEquals(1, lostAfter(listOf(video(1, 0, 1), video(2, 0, 1), video(3, 0, 2), video(4, 0, 1))))
     }
 }

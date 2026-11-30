@@ -306,6 +306,15 @@ class DisplaySession(private val packets: Packets, private val hevc: Boolean = f
             older.forEach { frames.remove(it) }
             needKeyframe = true
         }
+        // A frame of which nothing came at all (a group the PC gave up as late
+        // before any of it reached us, as a frame of the cursor alone is one
+        // packet): the PC numbers the frames it sends one after the other, so
+        // a number skipped is a frame lost, and what follows it is decoded on
+        // a picture it was not made against (red smears where it changed).
+        if (newest >= 0 && number - newest > 1) {
+            synchronized(timing) { lost += number - newest - 1 - older.size }
+            needKeyframe = true
+        }
         frames.remove(number)
         newest = number
         if (codec == null) {
