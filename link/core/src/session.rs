@@ -1089,6 +1089,8 @@ pub struct Session {
     sealer: Sealer,
     opener: Mutex<Opener>,
     dropped: AtomicU64,
+    /// A thread is making this session's QUIC path (Node::upgrade): one at a time.
+    upgrading: AtomicBool,
     /// Realtime its QUIC paths dropped, said once a second at most.
     drops: Mutex<crate::quic::Drops>,
     /// The machine slept since the thread last looked (clock.rs).
@@ -1403,6 +1405,7 @@ impl Session {
             sealer: std::mem::replace(&mut established.sealer, Sealer::new(&[0; 32], 0)),
             opener: Mutex::new(std::mem::replace(&mut established.opener, Opener::new(&[0; 32], 0))),
             dropped: AtomicU64::new(0),
+            upgrading: AtomicBool::new(false),
             drops: Mutex::default(),
             resume: crate::clock::Resume::new(),
             kicked: AtomicBool::new(false),
@@ -1532,6 +1535,16 @@ impl Session {
     /// What it runs on now: "lan", "usb"; None while it waits for a path.
     pub fn path(&self) -> Option<String> {
         self.current().map(|path| path.kind.clone())
+    }
+
+    /// Whether this is the one thread making the session's QUIC path (false:
+    /// another is at it); end_upgrade() when it is done.
+    pub(crate) fn begin_upgrade(&self) -> bool {
+        !self.upgrading.swap(true, Ordering::SeqCst)
+    }
+
+    pub(crate) fn end_upgrade(&self) {
+        self.upgrading.store(false, Ordering::SeqCst);
     }
 
     /// The path is a QUIC connection (quic.rs), not a TCP one or a stream.

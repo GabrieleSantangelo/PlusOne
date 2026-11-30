@@ -21,6 +21,12 @@ pub type Handler = Arc<dyn Fn(Incoming) + Send + Sync>;
 /// The other side says it takes QUIC (its hello): a QUIC path to it is
 /// tried this long, beside the TCP one the session has already.
 const QUIC_TRY: Duration = Duration::from_secs(3);
+/// A QUIC path that did not come is tried again after each of these (the
+/// other side may have been starting: an app just installed or restarted
+/// listens a few seconds after its TCP, and a network that was not ready),
+/// then TCP stays until the next session.
+const QUIC_AGAIN: [Duration; 4] =
+    [Duration::from_secs(4), Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
 
 pub enum Event {
     /// A session with a paired device, up.
@@ -319,12 +325,30 @@ impl NodeInner {
         let Some((address, kind)) = upgrade else { return };
         let (node, session) = (self.clone(), session.clone());
         let _ = std::thread::Builder::new().name("link-quic-upgrade".into()).spawn(move || {
-            if session.is_closed() || session.by_quic() {
+            if !session.begin_upgrade() {
                 return;
             }
-            if let Err(e) = node.connect_quic(address, QUIC_TRY, &kind) {
-                log!("{address}: no QUIC path ({e}): TCP stays");
+            let mut tried = 0;
+            loop {
+                if session.is_closed() || session.by_quic() || node.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                match node.connect_quic(address, QUIC_TRY, &kind) {
+                    Ok(_) => break,
+                    Err(e) => match QUIC_AGAIN.get(tried) {
+                        Some(wait) => {
+                            log!("{address}: no QUIC path ({e}): again in {} s", wait.as_secs());
+                            std::thread::sleep(*wait);
+                            tried += 1;
+                        }
+                        None => {
+                            log!("{address}: no QUIC path ({e}): TCP stays");
+                            break;
+                        }
+                    },
+                }
             }
+            session.end_upgrade();
         });
     }
 }
