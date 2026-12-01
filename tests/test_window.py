@@ -18,6 +18,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
+from plusone import presence  # noqa: E402
 from plusone import gui, link  # noqa: E402
 from plusone.engine import Settings, State  # noqa: E402
 from plusone.link import Tablets  # noqa: E402
@@ -35,6 +36,9 @@ class Nearby:
     def addresses(self, app_id):
         return [(a, p) for i, a, p, _n in self.found if i == app_id]
 
+    def refresh_pairing(self):
+        pass
+
     def refresh(self):
         pass
 
@@ -49,7 +53,7 @@ def make(monkeypatch, tmp_path, tablets=()):
     app.settings = Settings()
     app.discovery = Nearby()
     app.tablets = Tablets(app.settings, discovery=app.discovery, paired=paired)
-    app.controller = types.SimpleNamespace(state=State.IDLE, running=False, detail=("", {}),
+    app.controller = types.SimpleNamespace(state=State.IDLE, running=False, detail=("", {}), mirroring=False,
                                            start=lambda: None, stop=lambda: None)
     app.listeners, app.log_listeners, app.log_lines = [], [], ["a line of the log"]
     app.status_text = lambda: ("Ready", "")
@@ -69,6 +73,18 @@ def make(monkeypatch, tmp_path, tablets=()):
     app.set_device = lambda kind, on: (setattr(app.settings, kind, on), changed())
     app.set_camera_options = lambda facing, quality: (setattr(app.settings, "camera_facing", facing),
                                                       setattr(app.settings, "camera_quality", quality))
+    # What the window asks the application besides (plusone/app.py): the tablet's state as the probe
+    # says it (None: not probed), the link's service, the settings it changes.
+    app.connection = lambda: (None, None)
+    app.can_restart_link = lambda: True
+    app.restart_link = lambda: None
+    app.search_now = lambda: None
+    app.choose_and_sign = lambda window: None
+    app.tablet_updates = types.SimpleNamespace(check=lambda: None)
+    app.set_allow_mirror = lambda on: setattr(app.settings, "allow_mirror", on)
+    app.set_mirror_control = lambda on: setattr(app.settings, "mirror_control", on)
+    app.set_cable = lambda on: setattr(app.settings, "cable", on)
+    app.set_share_signatures = lambda on: setattr(app.settings, "share_signatures", on)
     app.use_tablet = lambda fp: (app.tablets.use(fp), changed())
     app.forget_tablet = lambda fp: (app.tablets.forget(fp), changed())
     return gui.Window(app), app
@@ -91,11 +107,16 @@ def test_without_a_tablet_the_window_offers_pairing(monkeypatch, tmp_path):
 def test_the_tablet_in_use(monkeypatch, tmp_path):
     win, app = make(monkeypatch, tmp_path, [(OFFICE, "Office"), (KITCHEN, "Kitchen")])
     assert win.stack.get_visible_child_name() == "tablet"
-    assert win.name_label.get_label() == "Kitchen" and win.status_label.get_label() == "Not found: open Plus One on the tablet"
+    # Not probed yet: looked for (docs/CONNECTION.md: what the window says comes from the acks).
+    assert win.name_label.get_label() == "Kitchen" and win.status_label.get_label() == "Looking for the tablet…"
     assert win.screen_button.get_label() == "Use as second screen"
-    app.discovery.found = [(KITCHEN[:16], "10.0.0.2", 47236, "Kitchen")]
+    app.connection = lambda: (presence.DISCONNECTED, None)
     win._refresh()
-    assert win.status_label.get_label() == "Ready" and win.where_label.get_label() == "Ready"
+    assert win.status_label.get_label() == "Not connected: open Plus One on the tablet"
+    app.discovery.found = [(KITCHEN[:16], "10.0.0.2", 47236, "Kitchen")]
+    app.connection = lambda: (presence.CONNECTED, "Wi-Fi")
+    win._refresh()
+    assert win.status_label.get_label() == "Connected · Wi-Fi" and win.where_label.get_label() == "Connected · Wi-Fi"
     # The Tablets page: the paired ones, the one in use checked.
     assert [row.get_title() for row in win.tablet_rows] == ["Kitchen", "Office"]
     win.activate_action("win.use-tablet", GLib.Variant("s", OFFICE))
