@@ -174,6 +174,9 @@ class BleAnnouncer(private val context: Context, private val appFingerprint: Str
         }
     }
 
+    /** (advertiser() is null without BLUETOOTH_ADVERTISE; taken back meanwhile, the
+     * SecurityException is caught.) */
+    @android.annotation.SuppressLint("MissingPermission")
     @Synchronized
     fun stop() {
         handler.removeCallbacks(rotate)
