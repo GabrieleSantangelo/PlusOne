@@ -169,13 +169,23 @@ def test_an_older_plus_one_with_nothing_in_use_is_replaced(monkeypatch):
     assert replacing(monkeypatch, None, busy=None, state="idle")[0] == [(4242, signal.SIGTERM)]
 
 
+def _this_and_newer():
+    """This version, and one newer (its minor up): the tests follow each release."""
+    from plusone import __version__
+    major, minor = (int(part) for part in __version__.split(".")[:2])
+    return __version__, f"{major}.{minor + 1}.0"
+
+
+THIS, NEWER = _this_and_newer()
+
+
 @pytest.mark.parametrize("version, busy, state", [
     ("0.9.2", True, "idle"),          # the camera, a PDF out for signing...: in use
     ("0.9.2", None, "streaming"),     # one before Busy(): connected
     ("0.9.2", "no answer", "idle"),
-    ("0.10.0", False, "idle"),        # this version
-    ("0.11.0", False, "idle"),        # a newer one: never replaced by an older
-    ("0.10.0~rc1", False, "idle"),
+    (THIS, False, "idle"),            # this version
+    (NEWER, False, "idle"),           # a newer one: never replaced by an older
+    (f"{THIS}~rc1", False, "idle"),
 ])
 def test_a_plus_one_newer_or_in_use_is_left_running(monkeypatch, version, busy, state):
     from plusone import app

@@ -1,6 +1,31 @@
 # Changelog
 
-## Unreleased (1.0)
+## 0.11.0
+
+- **The desktop's picture no longer smears after a lost frame**: a frame of
+  which nothing reached the tablet (a group the PC gave up as late, as one of
+  the cursor alone is a single packet) was not noticed, and the next ones were
+  decoded on a picture they were not made against (red smears around the
+  mouse until the next keyframe). The tablet now checks the frames' numbers:
+  one skipped is a frame lost, and a keyframe is asked for at once.
+- **The desktop's bitrate no longer falls to its least after a keyframe**: on
+  QUIC's groups a keyframe was reckoned at a datagram's 100 ms of the budget;
+  Intel's encoders make keyframes 3 to 10 times the size they are asked for,
+  so none fitted at any bitrate and each cut the bitrate down to 800 kbit/s
+  (a blocky desktop for seconds). It is reckoned at 300 ms there, as the
+  groups give it.
+- **The desktop's delay bounded, as the webcam's**: frames later than the
+  freshest by half a second, or more than ten in the tablet's decoder, are
+  dropped until a fresh keyframe: the picture waits and comes back live,
+  never seconds late.
+- **QUIC asked for again**: a session's QUIC path that did not come (the app
+  just restarted) is tried again after 4, 10, 30 and 60 s, where it stayed on
+  TCP until the next session.
+- **The tablet's Bluetooth audio followed on BlueZ's events**, not looked at
+  every 5 s while the speakers are on; with no tablet in use no device is
+  matched by a missing name.
+- **The relay** (not run by the project yet) lets go of a side whose other
+  never came, and keeps 256 waiting at most.
 
 - **The speakers' sound at the PC's volume, but never a weak signal**: the
   sink's volume (what the PC's keys set) was applied before the 16 bits, so at
