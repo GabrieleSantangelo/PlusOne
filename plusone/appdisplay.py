@@ -128,7 +128,7 @@ LATE = 0.1
 # leave cpb-size be), at 100 ms none fitted at any bitrate and every one cut
 # the bitrate down to MIN_KBPS (a blocky desktop for seconds); under the
 # tablet's LagBound LAG_MAX (0.5 s), which would take it for late.
-KEY_GROUP_TIME = 0.3
+KEY_GROUP_TIME = float(os.environ.get("PLUSONE_KEY_GROUP_TIME", "0.3"))  # (0.1: as before 0.11.0)
 LINK_ROOM = 512 << 10
 TOLD = 0.9
 # A frame bigger than all that goes once no more than this waits before it
