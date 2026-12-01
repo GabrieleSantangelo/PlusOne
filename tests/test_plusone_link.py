@@ -41,7 +41,7 @@ def world(tmp_path):
 
 @pytest.fixture
 def quic_world(tmp_path):
-    """As world, the session moving to QUIC once made (PLUSONE_LINK_QUIC=1)."""
+    """As world, the session moving to QUIC once made (as by default; PLUSONE_LINK_QUIC=0 not)."""
     yield from _world(tmp_path, quic=True)
 
 
@@ -214,7 +214,7 @@ def test_watch_sees_the_tablet_come_and_go(world):
     assert gone.wait(25), events
     kinds = [e["event"] for e in events]
     assert kinds[0] == "up" and kinds[-1] == "gone" and "detached" in kinds and events[0]["device"] == tablet_id
-    # What it is on, and what carries it (TCP: plus-one-link moves to QUIC only with PLUSONE_LINK_QUIC=1).
+    # What it is on, and what carries it (TCP: PLUSONE_LINK_QUIC=0 keeps plus-one-link off QUIC).
     assert (events[0]["path"], events[0]["transport"]) == ("lan", "tcp")
     watcher.close()
 

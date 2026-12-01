@@ -1057,9 +1057,10 @@ fn main() {
     std::thread::Builder::new().name("link-idle".into()).spawn(move || reaper.reap()).unwrap();
     let events = daemon.clone();
     node.on_event(move |event| events.event(event));
-    // PLUSONE_LINK_QUIC=1: a TCP session moves to QUIC where the tablet
-    // takes it (its hello says so); off until it beats TCP everywhere.
-    if std::env::var("PLUSONE_LINK_QUIC").as_deref() == Ok("1") {
+    // A TCP session moves to QUIC where the tablet takes it (its hello says
+    // so): the video's frames in groups, one controller for all (0.11.0 on;
+    // PLUSONE_LINK_QUIC=0 keeps it on TCP).
+    if std::env::var("PLUSONE_LINK_QUIC").as_deref() != Ok("0") {
         node.upgrade_to_quic(true);
         log!("QUIC: TCP paths move to it where the tablet takes it");
     }

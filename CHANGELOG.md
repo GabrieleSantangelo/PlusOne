@@ -2,6 +2,10 @@
 
 ## 0.11.0
 
+- **QUIC on by default**: a session made over TCP moves to QUIC where the
+  tablet takes it (the video's frames in groups, one congestion controller for
+  the picture, the sound and the transfers). `PLUSONE_LINK_QUIC=0` in
+  plus-one-link's environment keeps it on TCP.
 - **The desktop's picture no longer smears after a lost frame**: a frame of
   which nothing reached the tablet (a group the PC gave up as late, as one of
   the cursor alone is a single packet) was not noticed, and the next ones were
