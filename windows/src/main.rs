@@ -1,0 +1,176 @@
+//! Plus One on Windows (a first version, from the command line): the
+//! tablet paired, then the desktop shown on it with its pen and fingers as
+//! Windows' own, over the same link and protocol as on Linux.
+//!
+//!   plusone pair <tablet's address>   pair (the tablet in "Pair a new PC")
+//!   plusone tablets                   the paired tablets
+//!   plusone forget <id>               forget one
+//!   plusone monitors                  the monitors that can be shown
+//!   plusone [display] [options]       the desktop on the tablet
+//!       --address IP[:PORT]  where the tablet is (else: where it was, mDNS)
+//!       --tablet-id ID       which paired tablet (when there are several)
+//!       --monitor N          which monitor (plusone monitors; else a
+//!                            virtual one if there is one, else the primary)
+//!       --fps N              frames a second at most (60)
+//!       --kbps N             the bitrate at most (8000 for 1920x1200)
+//!       --size WxH           the picture's size (else the tablet's proportions)
+//!       --no-touch           the tablet's pen and fingers not used
+
+mod capture;
+mod config;
+mod display;
+mod encode;
+mod input;
+mod link;
+mod pairing;
+
+use std::io::Write;
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+fn value(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn number(args: &[String], name: &str, default: u32) -> Result<u32, String> {
+    match value(args, name) {
+        Some(v) => v.parse().map_err(|_| format!("{name}: not a number: {v}")),
+        None => Ok(default),
+    }
+}
+
+fn pair(args: &[String]) -> Result<(), String> {
+    let address = args.get(1).ok_or("plusone pair <tablet's address, as the tablet shows it>")?;
+    let address: SocketAddr = address.parse().or_else(|_| {
+        address.parse::<std::net::IpAddr>().map(|ip| SocketAddr::new(ip, pairing::APP_PORT))
+    }).map_err(|_| format!("not an address: {address}"))?;
+    println!("Pairing with the tablet at {address}...");
+    let (fingerprint, name) = pairing::pair(address, |name, code| {
+        println!();
+        println!("  {name} shows a code: is it {} {}?", &code[..3], &code[3..]);
+        print!("  Confirm it on the tablet too, then here [y/N]: ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sì")
+    })?;
+    println!("Paired with {name} ({}).", &fingerprint[..16]);
+    Ok(())
+}
+
+fn tablets() -> Result<(), String> {
+    let paired = config::paired();
+    if paired.is_empty() {
+        println!("No tablet paired yet: plusone pair <tablet's address>");
+    }
+    for (fp, entry) in paired {
+        let at = entry["link_at"].as_str().map(|a| format!(", last at {a}")).unwrap_or_default();
+        println!("{}  {}{at}", &fp[..16], config::paired_name(&entry));
+    }
+    Ok(())
+}
+
+fn monitors() -> Result<(), String> {
+    for (i, m) in capture::monitors()?.iter().enumerate() {
+        println!("{i}: {} {}x{} at ({}, {}){}", m.name, m.width(), m.height(), m.rect.left, m.rect.top,
+                 if m.primary { ", primary" } else { "" });
+    }
+    Ok(())
+}
+
+/// Capture, conversion and encoding measured on a monitor, no tablet
+/// needed: what the desktop would cost here.
+fn bench(args: &[String]) -> Result<(), String> {
+    let monitor = display::choose_monitor(value(args, "--monitor").and_then(|m| m.parse().ok()))?;
+    let size = (1920usize, 1200usize);
+    let content = encode::content_rect((monitor.width(), monitor.height()), size);
+    println!("{} {}x{} into {}x{} at {:?}", monitor.name, monitor.width(), monitor.height(), size.0, size.1, content);
+    let mut capture = capture::Capture::new(monitor)?;
+    let mut encoder = encode::H264::new(8000, 60.0)?;
+    let mut picture = encode::I420::new(size.0, size.1);
+    let (mut grabbed, mut converted, mut encoded, mut bytes, mut keys) = (Vec::new(), Vec::new(), Vec::new(), 0usize, 0);
+    let started = std::time::Instant::now();
+    let mut frames = 0;
+    while frames < 120 && started.elapsed() < std::time::Duration::from_secs(20) {
+        let t = std::time::Instant::now();
+        let Some(frame) = capture.next(100)? else {
+            if frames == 0 { continue } else { break }
+        };
+        grabbed.push(t.elapsed().as_secs_f64() * 1000.0);
+        let t = std::time::Instant::now();
+        encode::convert(frame, &mut picture, content);
+        converted.push(t.elapsed().as_secs_f64() * 1000.0);
+        let t = std::time::Instant::now();
+        if frames % 30 == 0 {
+            encoder.keyframe();
+        }
+        if let Some((data, key)) = encoder.encode(&picture)? {
+            bytes += data.len();
+            keys += key as usize;
+            if frames == 0 && !data.starts_with(&[0, 0, 0, 1]) {
+                return Err("the encoder's output is not Annex B".into());
+            }
+        }
+        encoded.push(t.elapsed().as_secs_f64() * 1000.0);
+        frames += 1;
+    }
+    let median = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v.get(v.len() / 2).copied().unwrap_or(0.0) };
+    println!("{frames} frames: copied {:.1} ms, converted {:.1} ms, encoded {:.1} ms (medians); {} keyframes, {} KB",
+             median(&mut grabbed), median(&mut converted), median(&mut encoded), keys, bytes / 1024);
+    Ok(())
+}
+
+fn display(args: &[String]) -> Result<(), String> {
+    let address = value(args, "--address").map(|a| link::parse_address(&a)).transpose()?;
+    let (fingerprint, name) = link::tablet(value(args, "--tablet-id").as_deref())?;
+    let size = value(args, "--size").map(|s| {
+        s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).ok_or(format!("--size: WxH, not {s}"))
+    }).transpose()?;
+    let options = display::Options {
+        monitor: value(args, "--monitor").map(|m| m.parse().map_err(|_| format!("--monitor: {m}"))).transpose()?,
+        fps: number(args, "--fps", 60)?,
+        kbps: number(args, "--kbps", 8000)?,
+        size,
+        touch: !args.iter().any(|a| a == "--no-touch"),
+    };
+    let node = link::node()?;
+    println!("Looking for {name}...");
+    let session = link::connect(&node, &fingerprint, address)?;
+    println!("Connected to {name} ({}). The desktop goes to the tablet; Ctrl+C ends it.", session.path().unwrap_or_default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let result = display::run(session.clone(), options, stop);
+    session.close();
+    node.close();
+    result
+}
+
+fn main() {
+    // Coordinates in physical pixels on every monitor (capture and input agree).
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("pair") => pair(&args),
+        Some("tablets") => tablets(),
+        Some("forget") => args.get(1).ok_or("plusone forget <id>".to_owned()).and_then(|id| {
+            let fp = config::paired().keys().find(|fp| fp.starts_with(id.as_str())).cloned().ok_or("no such tablet")?;
+            config::forget(&fp).map(|_| println!("Forgotten."))
+        }),
+        Some("monitors") => monitors(),
+        Some("bench") => bench(&args),
+        Some("help") | Some("--help") | Some("-h") => {
+            println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!"))
+                .map(|l| l.trim_start_matches("//!").strip_prefix(' ').unwrap_or("")).collect::<Vec<_>>().join("\n"));
+            Ok(())
+        }
+        Some("display") => display(&args[1..]),
+        _ => display(&args),
+    };
+    if let Err(e) = result {
+        eprintln!("plusone: {e}");
+        std::process::exit(1);
+    }
+}

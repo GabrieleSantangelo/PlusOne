@@ -28,7 +28,7 @@ use crate::groups::{self, Groups};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::os::unix::net::UnixStream;
+use crate::sys::LocalStream as UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -424,15 +424,15 @@ pub(crate) fn endpoint(address: SocketAddr, server: Option<&Arc<rustls::ServerCo
     // Room for a keyframe's burst when the thread that reads is a moment late
     // (the default, about 200 KB, is lost to the kernel and read by the
     // controller as loss), as the session's own UDP path has.
-    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-        crate::sys::set_int(std::os::fd::AsRawFd::as_raw_fd(&socket), libc::SOL_SOCKET, option, crate::session::UDP_BUFFER);
-    }
+    crate::sys::set_buffers(crate::sys::AsRawFd::as_raw_fd(&socket), crate::session::UDP_BUFFER);
     let key = ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
         .map_err(|_| io::Error::other("no random key"))?;
     let mut config = EndpointConfig::default();
     config.cid_generator(move || Box::new(MacCids(key.clone())));
     let _entered = runtime().enter();
     let marking = Arc::new(Marking::new());
+    // Marked by dscp.rs's socket on Linux and Android; quinn's own elsewhere (Windows).
+    #[cfg(unix)]
     let quinn = if crate::dscp::on() {
         let socket = Arc::new(crate::dscp::Socket::new(socket, marking.clone())?);
         quinn::Endpoint::new_with_abstract_socket(config, server, socket, Arc::new(quinn::TokioRuntime))?
@@ -440,6 +440,8 @@ pub(crate) fn endpoint(address: SocketAddr, server: Option<&Arc<rustls::ServerCo
         // quinn's own socket, as before dscp.rs: every packet DSCP 0.
         quinn::Endpoint::new(config, server, socket, Arc::new(quinn::TokioRuntime))?
     };
+    #[cfg(not(unix))]
+    let quinn = quinn::Endpoint::new(config, server, socket, Arc::new(quinn::TokioRuntime))?;
     Ok(Endpoint { quinn, marking })
 }
 
@@ -582,12 +584,12 @@ pub(crate) fn listen(endpoint: Endpoint, server: Arc<rustls::ServerConfig>, gate
 fn bridge(conn: &Connection, mut send: quinn::SendStream, mut recv: quinn::RecvStream, rate: Arc<AtomicU64>,
           realtime: Arc<AtomicU64>, groups: Arc<groups::Shared>) -> io::Result<UnixStream> {
     let conn = conn.clone();
-    let (ours, theirs) = UnixStream::pair()?;
+    let (ours, theirs) = crate::sys::stream_pair()?;
     crate::stream::little_room(&theirs);
     ours.set_nonblocking(true)?;
     let ours = {
         let _entered = runtime().enter();
-        tokio::net::UnixStream::from_std(ours)?
+        crate::sys::tokio_stream(ours)?
     };
     let (mut from_session, mut to_session) = ours.into_split();
     runtime().spawn(async move {

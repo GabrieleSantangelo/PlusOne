@@ -23,6 +23,12 @@ quinn-proto = { version = "0.11", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 bytes = "1"
 
+# Windows (sys/windows.rs, mdns.rs, clock.rs): Winsock, the interfaces, mDNS's shared port.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming"] }
+if-addrs = "0.13"
+socket2 = { version = "0.5", features = ["all"] }
+
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 

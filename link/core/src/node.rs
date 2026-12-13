@@ -10,7 +10,8 @@ use crate::log;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
+#[cfg(test)]
+use crate::sys::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -187,7 +188,7 @@ impl NodeInner {
     }
 
     /// As accept(), on a QUIC connection's stream (its datagrams the path's).
-    fn accept_quic(self: &Arc<Self>, stream: std::os::unix::net::UnixStream, quic: crate::quic::Quic) -> std::io::Result<Arc<Session>> {
+    fn accept_quic(self: &Arc<Self>, stream: crate::sys::LocalStream, quic: crate::quic::Quic) -> std::io::Result<Arc<Session>> {
         let conn = rustls::ServerConnection::new(self.server.clone()).map_err(|e| std::io::Error::other(e.to_string()))?;
         let stream = addressed(stream, &quic);
         let mut established = match session::establish(conn.into(), stream, false, self.hello(), "lan", &|peer| self.ours(peer)) {
@@ -355,7 +356,7 @@ impl NodeInner {
 
 /// An accept() error that no retry mends: its socket is gone.
 fn listener_gone(error: &std::io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EFAULT))
+    crate::sys::listener_gone(error)
 }
 
 /// A TCP listener's thread ending: told, unless the node is closed.
@@ -608,7 +609,7 @@ impl Node {
         drop(sessions);
         for (_, listener) in self.0.listeners.lock().unwrap().drain(..) {
             // A listening socket shut down: its accept() returns at once.
-            crate::sys::shutdown(listener.as_raw_fd());
+            crate::sys::stop_listener(&listener);
         }
         if let Some(endpoint) = self.0.quic.lock().unwrap().take() {
             endpoint.close();
@@ -657,7 +658,7 @@ impl Node {
 /// A QUIC path's stream with the IP under it: the session's side socket
 /// for small realtime datagrams (session.rs) goes to the same host.
 /// PLUSONE_LINK_RAW=0: none (a live A/B).
-fn addressed(stream: std::os::unix::net::UnixStream, quic: &crate::quic::Quic) -> Box<dyn Stream> {
+fn addressed(stream: crate::sys::LocalStream, quic: &crate::quic::Quic) -> Box<dyn Stream> {
     if std::env::var_os("PLUSONE_LINK_RAW").is_some_and(|v| v == "0") {
         return Box::new(stream);
     }
@@ -668,8 +669,8 @@ fn addressed(stream: std::os::unix::net::UnixStream, quic: &crate::quic::Quic) -
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::os::fd::RawFd;
-    use std::os::unix::net::UnixStream;
+    use crate::sys::RawFd;
+    use crate::sys::LocalStream as UnixStream;
     use std::sync::mpsc;
     use std::time::Instant;
 
@@ -755,7 +756,7 @@ mod tests {
             Event::Path(session, _) => drop(path_of.send(session)),
             _ => {}
         });
-        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (ours, theirs) = crate::sys::stream_pair().unwrap();
         let accepter = tablet.clone();
         std::thread::spawn(move || accepter.accept_stream(Box::new(theirs), "usb").map(|_| ()));
         let (taken, has_path) = mpsc::channel();
@@ -801,6 +802,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]  // Winsock's shutdown leaves accept() be: no listener dies so there
     fn a_tcp_listener_that_dies_is_told_and_can_listen_again() {
         // Its socket gone under it: accept() failed for ever, retried each 100 ms,
         // and the device was never reached again till the app restarted.

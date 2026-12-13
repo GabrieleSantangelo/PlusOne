@@ -46,7 +46,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use crate::sys::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -180,7 +180,7 @@ const DRAIN_LEAST: f64 = 1000.0;
 /// realtime, a ping) queued meanwhile waits behind no more than this.
 const WRITE_SLICE: usize = 16 << 10;
 /// Room in the UDP socket, each way: a keyframe's packets at once.
-pub(crate) const UDP_BUFFER: libc::c_int = 4 << 20;
+pub(crate) const UDP_BUFFER: usize = 4 << 20;
 /// Room in a channel's socket, each way (the system caps it: a control
 /// message is at most about 200 KB; more goes on a bulk channel).
 const CHANNEL_BUFFER: usize = 1 << 20;
@@ -1258,14 +1258,9 @@ pub(crate) fn establish(mut conn: rustls::Connection, mut stream: Box<dyn Stream
             // AF41, which Wi-Fi puts in its video queue (WMM AC_VI, RFC
             // 8325); the stream stays best effort.
             let tos = crate::dscp::REALTIME_TOS.into();
-            if local.is_ipv4() {
-                sys::set_int(udp.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TOS, tos);
-            } else {
-                sys::set_int(udp.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_TCLASS, tos);
-            }
+            sys::set_tos(udp.as_raw_fd(), local.is_ipv4(), tos);
             // As much as the system allows (net.core.wmem_max, rmem_max).
-            sys::set_int(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, UDP_BUFFER);
-            sys::set_int(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, UDP_BUFFER);
+            sys::set_buffers(udp.as_raw_fd(), UDP_BUFFER);
             Some(udp)
         }
         None => None,
@@ -1586,10 +1581,7 @@ impl Session {
     /// before it was encoded, and then packets dropped late, frames broken.)
     pub fn queued(&self) -> usize {
         let path = self.current();
-        let mut queued: libc::c_int = 0;
-        if let Some(udp) = path.as_ref().and_then(|path| path.udp.as_ref()) {
-            unsafe { libc::ioctl(udp.as_raw_fd(), libc::TIOCOUTQ, &mut queued) };
-        }
+        let queued = path.as_ref().and_then(|path| path.udp.as_ref()).map_or(0, |udp| sys::outq(udp.as_raw_fd()));
         let quic = path.as_ref().and_then(|path| path.quic.as_ref()).map_or(0, |quic| quic.queued());
         // The stream's backlog is the realtime's to wait behind only where
         // it goes on the stream (a cable, Bluetooth, TCP before UDP is
@@ -1598,7 +1590,7 @@ impl Session {
         // left out until it was done, and no keyframe fitted.
         let outbox = self.outbox.lock().unwrap();
         let waiting = if path.as_ref().is_some_and(|path| path.udp_works()) { outbox.urgent.len() } else { outbox.len() };
-        queued.max(0) as usize + quic + waiting
+        queued + quic + waiting
     }
 
     /// The channels open now.
@@ -2778,12 +2770,9 @@ impl Session {
         if let Some(paced) = paced.filter(|_| self.outbox.lock().unwrap().reliable_bytes > 0) {
             wait = wait.min(paced);  // the reliable frames' next turn
         }
-        let mut fds: Vec<libc::pollfd> = std::iter::once(libc::pollfd { fd: self.wake.fd(), events: libc::POLLIN, revents: 0 })
-            .chain(lives.iter().map(|live| libc::pollfd {
-                fd: live.stream.as_raw_fd(),
-                events: libc::POLLIN | if live.blocked { libc::POLLOUT } else { 0 },
-                revents: 0,
-            }))
+        let mut fds: Vec<sys::PollFd> = std::iter::once(sys::polled(self.wake.fd(), sys::POLLIN))
+            .chain(lives.iter().map(|live| sys::polled(live.stream.as_raw_fd(),
+                                                       sys::POLLIN | if live.blocked { sys::POLLOUT } else { 0 })))
             .collect();
         if let Err(e) = sys::poll(&mut fds, Some(if more { Duration::ZERO } else { wait.min(PING_EVERY) })) {
             lost.push((0, Lost::Failed(e.to_string())));
@@ -2793,7 +2782,7 @@ impl Session {
             self.wake.clear();
         }
         for (index, live) in lives.iter_mut().enumerate() {
-            if fds[index + 1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
+            if fds[index + 1].revents & (sys::POLLIN | sys::POLLERR | sys::POLLHUP) == 0 {
                 continue;
             }
             match self.take_in(live, plain) {
@@ -3174,7 +3163,7 @@ impl Session {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     //! A PC's session with a tablet faked by hand: the frames a broken or
     //! hostile one may send, or not. The session's threads are counted by

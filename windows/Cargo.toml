@@ -1,0 +1,41 @@
+[package]
+name = "plus-one-windows"
+version = "0.1.0"
+description = "Plus One on Windows: the tablet's screen, pen and touch for a Windows PC, over Plus One's link"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+# A workspace of its own: link/'s builds (Linux, Android) never see it.
+[workspace]
+
+[[bin]]
+name = "plusone"
+path = "src/main.rs"
+
+[dependencies]
+plus-one-link = { path = "../link/core" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+ring = "0.17"
+serde_json = "1"
+openh264 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_SystemInformation",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Controls",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+strip = true

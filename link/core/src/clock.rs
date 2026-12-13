@@ -15,6 +15,7 @@ use std::time::Duration;
 /// as they were); smaller ones add up until it is reached.
 pub const MIN_SLEEP: Duration = Duration::from_secs(2);
 
+#[cfg(unix)]
 fn read(clock: libc::clockid_t) -> Duration {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(clock, &mut now) };
@@ -22,9 +23,23 @@ fn read(clock: libc::clockid_t) -> Duration {
 }
 
 /// How long the machine has been suspended since it booted.
+#[cfg(unix)]
 pub fn asleep() -> Duration {
     let boot = read(libc::CLOCK_BOOTTIME);
     boot.saturating_sub(read(libc::CLOCK_MONOTONIC))
+}
+
+/// The same on Windows: the interrupt time counts the sleep, its unbiased
+/// one does not (100 ns units, both).
+#[cfg(windows)]
+pub fn asleep() -> Duration {
+    use windows_sys::Win32::System::WindowsProgramming::{QueryInterruptTime, QueryUnbiasedInterruptTime};
+    let (mut with, mut without) = (0u64, 0u64);
+    unsafe {
+        QueryInterruptTime(&mut with);
+        QueryUnbiasedInterruptTime(&mut without);
+    }
+    Duration::from_nanos(with.saturating_sub(without).saturating_mul(100))
 }
 
 /// What one watcher saw of the machine's sleep: asks whether it slept since

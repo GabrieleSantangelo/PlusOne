@@ -2,10 +2,13 @@
 //! port 5353 (shared with Avahi, if it runs), on every interface, and
 //! what answers within a moment. Android's responder answers this way, not
 //! to a query from another port (legacy unicast).
+// On Windows IPv6 is browsed on Linux and Android only: what is theirs alone goes unused there.
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::time::{Duration, Instant};
 
@@ -67,6 +70,7 @@ pub struct Found {
 }
 
 /// The IPv4 addresses of the interfaces up, with multicast, not loopback.
+#[cfg(unix)]
 fn interfaces() -> Vec<Ipv4Addr> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -91,6 +95,7 @@ fn interfaces() -> Vec<Ipv4Addr> {
     found
 }
 
+#[cfg(unix)]
 fn interface_name(entry: &libc::ifaddrs) -> String {
     if entry.ifa_name.is_null() {
         String::new()
@@ -100,6 +105,7 @@ fn interface_name(entry: &libc::ifaddrs) -> String {
 }
 
 /// The indexes of the interfaces up, with multicast, with an IPv6 address, not loopback nor virtual.
+#[cfg(unix)]
 fn interfaces6() -> Vec<u32> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -128,6 +134,7 @@ fn interfaces6() -> Vec<u32> {
 
 /// The IPv6 side of the same: a network where the responder answers IPv6 queries and not IPv4 ones (a phone's
 /// hotspot, a router that filters one) is found by this one; Avahi asks both.
+#[cfg(unix)]
 fn socket6() -> io::Result<UdpSocket> {
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -148,6 +155,7 @@ fn socket6() -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
+#[cfg(unix)]
 fn socket() -> io::Result<UdpSocket> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -182,6 +190,7 @@ fn query(service: &str) -> Vec<u8> {
 
 /// Who serves service ("_plusone-link._tcp.local"), within wait (KEPT at
 /// most); done as soon as stop says so of one found.
+#[cfg(unix)]
 pub fn browse(service: &str, wait: Duration, stop: impl Fn(&Found) -> bool) -> io::Result<Vec<Found>> {
     let socket = socket()?;
     let fd = socket.as_raw_fd();
@@ -256,6 +265,58 @@ pub fn browse(service: &str, wait: Duration, stop: impl Fn(&Found) -> bool) -> i
                 if done {
                     return Ok(found);
                 }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// browse() on Windows: IPv4, port 5353 shared (SO_REUSEADDR) with
+/// Windows' own responder, as Chrome does; the same query, again a little
+/// later, and what answers within wait.
+#[cfg(windows)]
+pub fn browse(service: &str, wait: Duration, stop: impl Fn(&Found) -> bool) -> io::Result<Vec<Found>> {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let interfaces: Vec<Ipv4Addr> = if_addrs::get_if_addrs().unwrap_or_default().into_iter()
+        .filter(|i| !i.is_loopback() && !crate::sys::virtual_interface(&i.name))
+        .filter_map(|i| match i.addr { if_addrs::IfAddr::V4(a) => Some(a.ip), _ => None })
+        .collect();
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT)))?;
+    let _ = socket.set_multicast_ttl_v4(255);
+    for interface in &interfaces {
+        let _ = socket.join_multicast_v4(&GROUP, interface);
+    }
+    let socket: UdpSocket = socket.into();
+    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let message = query(service);
+    let ask = || {
+        for interface in &interfaces {
+            let raw = socket2::SockRef::from(&socket);
+            let _ = raw.set_multicast_if_v4(interface);
+            let _ = socket.send_to(&message, SocketAddrV4::new(GROUP, PORT));
+        }
+    };
+    let started = Instant::now();
+    let mut again = [Duration::from_millis(250), Duration::from_millis(1000)].into_iter();
+    let mut next = again.next();
+    ask();
+    let mut records = Records::new(service);
+    let mut found: Vec<Found> = Vec::new();
+    let mut buf = [0u8; 9000];
+    while started.elapsed() < wait {
+        if next.is_some_and(|at| started.elapsed() >= at) {
+            ask();
+            next = again.next();
+        }
+        let Ok((length, from)) = socket.recv_from(&mut buf) else { continue };
+        let Some(changed) = records.read(&buf[..length]) else { continue };
+        for item in records.found(changed, from) {
+            let done = stop(&item);
+            found.push(item);
+            if done {
+                return Ok(found);
             }
         }
     }

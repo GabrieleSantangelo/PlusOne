@@ -99,12 +99,22 @@ pub(crate) fn video_streams() -> bool {
 }
 
 /// A line on stderr, with the time (the journal, under a service).
-#[cfg(not(target_os = "android"))]
+#[cfg(all(unix, not(target_os = "android")))]
 pub fn log(line: &str) {
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&now, &mut tm) };
     eprintln!("{:02}:{:02}:{:02} link: {line}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
+/// A line on stderr, with the time (local, as the Windows app's log).
+#[cfg(windows)]
+pub fn log(line: &str) {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut now = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut now) };
+    let now: windows_sys::Win32::Foundation::SYSTEMTIME = now;
+    eprintln!("{:02}:{:02}:{:02} link: {line}", now.wHour, now.wMinute, now.wSecond);
 }
 
 /// A line in the app's log (logcat, as the app's own: PlusOne, "link: ");

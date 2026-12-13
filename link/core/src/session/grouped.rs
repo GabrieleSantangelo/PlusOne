@@ -20,7 +20,7 @@
 use super::{Channel, Path, Session, MAX_DATAGRAM};
 use crate::sys;
 use std::io;
-use std::os::fd::AsRawFd;
+use crate::sys::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 

@@ -17,6 +17,8 @@
 //! goes on what the controller leaves the realtime anyway (quic.rs). The
 //! marking goes on at the first realtime and off only after MARKED_FOR
 //! without any: its switches are rare.
+// On Windows its socket is Linux's and Android's only: what is theirs alone goes unused there.
+#![cfg_attr(windows, allow(unused_imports, dead_code))]
 
 use crate::log;
 use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
@@ -24,6 +26,7 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,12 +51,15 @@ pub(crate) const REALTIME_TOS: u8 = AF41 << 2;
 /// pace's, a matter of rates.
 const MARKED_FOR: Duration = Duration::from_secs(10);
 /// linux/udp.h's; the same on Android, whose libc crate lacks it.
+#[cfg(unix)]
 const UDP_SEGMENT: libc::c_int = 103;
 /// Room for the control messages: the traffic class, GSO's segment size
 /// and the source address (in6_pktinfo, the biggest), 88 bytes at most.
+#[cfg(unix)]
 const CONTROL: usize = 128;
 /// A kind of send error (the packet lost) is logged once in this long at
 /// most (quinn-udp's interval).
+#[cfg(unix)]
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// QUIC's endpoints on this socket (quic.rs endpoint): on unless
@@ -61,6 +67,9 @@ const LOG_EVERY: Duration = Duration::from_secs(60);
 /// build: quinn's own socket, every QUIC packet DSCP 0). Read once; the
 /// raw UDP path's datagrams stay AF41 either way, as before.
 pub(crate) fn on() -> bool {
+    if cfg!(not(unix)) {
+        return false;  // Socket is Linux's (sendmsg's control messages); Windows: quinn's own
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("PLUSONE_LINK_DSCP").map_or(true, |v| v.trim() != "0");
@@ -114,6 +123,7 @@ impl Marking {
 }
 
 /// quinn's socket (its TokioRuntime's), sending with our traffic class.
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct Socket {
     io: tokio::net::UdpSocket,
@@ -128,6 +138,7 @@ pub(crate) struct Socket {
     logged: Mutex<Vec<(i32, Instant)>>,
 }
 
+#[cfg(unix)]
 impl Socket {
     /// On the current runtime.
     pub(crate) fn new(socket: std::net::UdpSocket, marking: Arc<Marking>) -> io::Result<Socket> {
@@ -263,6 +274,7 @@ impl Socket {
     }
 }
 
+#[cfg(unix)]
 impl AsyncUdpSocket for Socket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(Writable {
@@ -310,18 +322,21 @@ impl AsyncUdpSocket for Socket {
 /// UdpPollHelper): each poller its own, so any number of them wait at once
 /// (tokio's poll_send_ready wakes the last alone), and held in place:
 /// quinn asks before each packet, and nothing is allocated for it.
+#[cfg(unix)]
 struct Writable<Wait, Waiting> {
     /// A new wait (an Arc's clone, no allocation).
     wait: Wait,
     waiting: Option<Waiting>,
 }
 
+#[cfg(unix)]
 impl<Wait, Waiting> std::fmt::Debug for Writable<Wait, Waiting> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("Writable")
     }
 }
 
+#[cfg(unix)]
 impl<Wait, Waiting> UdpPoller for Writable<Wait, Waiting>
 where
     Wait: Fn() -> Waiting + Send + Sync + 'static,
@@ -341,16 +356,19 @@ where
     }
 }
 
+#[cfg(unix)]
 #[repr(C, align(8))]
 struct Control([u8; CONTROL]);
 
 /// A message's control messages, written one after the other.
+#[cfg(unix)]
 struct Cmsgs<'a> {
     msg: &'a mut libc::msghdr,
     next: *mut libc::cmsghdr,
     length: usize,
 }
 
+#[cfg(unix)]
 impl<'a> Cmsgs<'a> {
     /// msg's control: zeroes, CONTROL long.
     fn new(msg: &'a mut libc::msghdr) -> Cmsgs<'a> {
@@ -377,6 +395,7 @@ impl<'a> Cmsgs<'a> {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use super::*;

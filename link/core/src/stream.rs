@@ -4,8 +4,8 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
+use crate::sys::AsRawFd;
+use crate::sys::LocalStream as UnixStream;
 use std::time::Duration;
 
 pub trait Stream: Read + Write + AsRawFd + Send + Sync {
@@ -59,6 +59,8 @@ impl Stream for TcpStream {
     }
 }
 
+/// (On Windows a LocalStream is a TcpStream: the impl above.)
+#[cfg(unix)]
 impl Stream for UnixStream {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         UnixStream::set_nonblocking(self, on)
@@ -109,7 +111,7 @@ impl Write for Rated {
 }
 
 impl AsRawFd for Rated {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+    fn as_raw_fd(&self) -> crate::sys::RawFd {
         self.stream.as_raw_fd()
     }
 }
@@ -174,7 +176,7 @@ impl Write for Addressed {
 }
 
 impl AsRawFd for Addressed {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+    fn as_raw_fd(&self) -> crate::sys::RawFd {
         self.stream.as_raw_fd()
     }
 }
@@ -208,7 +210,7 @@ impl Stream for Addressed {
 pub fn bridge(mut read: impl FnMut(&mut [u8]) -> io::Result<usize> + Send + 'static,
               mut write: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static, chunk: usize)
               -> io::Result<UnixStream> {
-    let (ours, theirs) = UnixStream::pair()?;
+    let (ours, theirs) = crate::sys::stream_pair()?;
     little_room(&theirs);
     // Either side over: both are (the device's reads only time out, and a
     // socket pair's end cannot be seen from the side that only writes).
@@ -276,11 +278,11 @@ pub fn bridge(mut read: impl FnMut(&mut [u8]) -> io::Result<usize> + Send + 'sta
 /// own the far end of (a bridge to the cable): no more than this waits in
 /// the kernel, where nothing can go ahead of it (the session's urgent
 /// frames go ahead in its own queue). The kernel doubles it.
-pub const KERNEL_ROOM: libc::c_int = 8 << 10;
+pub const KERNEL_ROOM: usize = 8 << 10;
 
 /// The session's end of a bridge: KERNEL_ROOM.
-pub fn little_room(session_end: &impl std::os::fd::AsRawFd) {
-    crate::sys::set_int(session_end.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, KERNEL_ROOM);
+pub fn little_room(session_end: &impl AsRawFd) {
+    crate::sys::set_send_buffer(session_end.as_raw_fd(), KERNEL_ROOM);
 }
 
 /// A TCP path: no Nagle, and no more than KERNEL_ROOM not yet sent waits
@@ -288,8 +290,7 @@ pub fn little_room(session_end: &impl std::os::fd::AsRawFd) {
 /// acknowledged is the network's, as it has to be).
 pub fn tune_tcp(tcp: &std::net::TcpStream) {
     let _ = tcp.set_nodelay(true);
-    const TCP_NOTSENT_LOWAT: libc::c_int = 25;  // linux/tcp.h (Android's too)
-    crate::sys::set_int(std::os::fd::AsRawFd::as_raw_fd(tcp), libc::IPPROTO_TCP, TCP_NOTSENT_LOWAT, KERNEL_ROOM);
+    crate::sys::set_not_sent_lowat(tcp.as_raw_fd(), KERNEL_ROOM);
 }
 
 /// On a USB accessory, before the session: the app says it is there (this
@@ -329,7 +330,7 @@ mod tests {
 
     #[test]
     fn a_bridge_carries_both_ways() {
-        let (device, far) = UnixStream::pair().unwrap();
+        let (device, far) = crate::sys::stream_pair().unwrap();
         let (mut reader, mut writer) = (device.try_clone().unwrap(), device);
         let stream = bridge(move |buf| reader.read(buf), move |data| writer.write_all(data), 4096).unwrap();
         let (mut stream_in, mut stream_out) = (stream.try_clone().unwrap(), stream);
