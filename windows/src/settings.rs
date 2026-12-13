@@ -21,11 +21,15 @@ pub struct Settings {
     pub address: String,
     /// The PC's sound on the tablet's speakers whenever the tablet is there.
     pub speakers: bool,
+    /// The tablet's camera as this PC's webcam (once installed).
+    pub camera: bool,
+    /// Which of its cameras: "front" or "back".
+    pub camera_facing: String,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { tablet: None, monitor: None, quality: 0, fps: 60, touch: true, address: String::new(), speakers: false }
+        Settings { tablet: None, monitor: None, quality: 0, fps: 60, touch: true, address: String::new(), speakers: false, camera: false, camera_facing: "front".into() }
     }
 }
 
@@ -45,13 +49,16 @@ impl Settings {
             touch: v["touch"].as_bool().unwrap_or(d.touch),
             address: v["address"].as_str().unwrap_or("").to_owned(),
             speakers: v["speakers"].as_bool().unwrap_or(d.speakers),
+            camera: v["camera"].as_bool().unwrap_or(d.camera),
+            camera_facing: if v["camera_facing"].as_str() == Some("back") { "back".into() } else { d.camera_facing },
         }
     }
 
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(config::folder());
         let v = json!({"tablet": self.tablet, "monitor": self.monitor, "quality": self.quality, "fps": self.fps,
-                       "touch": self.touch, "address": self.address, "speakers": self.speakers});
+                       "touch": self.touch, "address": self.address, "speakers": self.speakers,
+                       "camera": self.camera, "camera_facing": self.camera_facing});
         let _ = std::fs::write(path(), v.to_string());
     }
 

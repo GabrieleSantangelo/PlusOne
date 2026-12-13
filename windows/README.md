@@ -6,8 +6,8 @@ and protocol as on Linux: Plus One's app on the tablet needs nothing new.
 Status: a first version. It pairs, finds the tablet, and streams a monitor
 to it with the pen and touch coming back as Windows' own pen and touch,
 from a window and a tray icon (in Italian or English) or the command line.
-The PC's sound plays on the tablet's speakers. Not yet: a virtual monitor of
-its own, the camera, the microphone, signing.
+The PC's sound plays on the tablet's speakers, and its camera is a webcam
+of the PC. Not yet: a virtual monitor of its own, the microphone, signing.
 
 ## Build
 
@@ -37,6 +37,31 @@ plusone --monitor 1 --fps 30   another monitor, fewer frames
 plusone bench                  capture and encoding measured here, no tablet needed
 plusone encoders               the GPU's H.264 encoders (PLUSONE_ENCODER=intel, nvidia or software picks)
 plusone speakers               the PC's sound on the tablet (plusone --speakers: with the desktop)
+```
+
+## The tablet's camera as a webcam
+
+Windows 11's own virtual cameras (MFCreateVirtualCamera): a webcam named
+"Plus One (tablet)" is there while Plus One runs, in every program (Teams,
+Zoom, the browser, Camera). Its media source is `plusone_vcam.dll` (the
+`vcam/` crate), which Windows' Frame Server loads; it must be installed once,
+as administrator, where that service can read it:
+
+```
+plusone install-camera         (as administrator; the app's "Install the webcam" asks Windows for it)
+```
+
+This copies the DLL to `%ProgramFiles%\Plus One` and registers it (HKLM). When
+a program starts the webcam, the DLL says so (shared memory) and Plus One
+asks the tablet for its camera (as on Linux: H.264 over the link, decoded by
+Media Foundation), then writes the pictures for the DLL to hand over;
+otherwise the webcam is black. On the tablet, Plus One → For the PC →
+Camera must be on.
+
+```
+plusone webcam [--back]        the webcam, from the command line
+plusone webcams                the webcams programs see
+plusone camera --snapshot x.bmp   the tablet's camera received and decoded, no webcam
 ```
 
 ## The tablet's speakers

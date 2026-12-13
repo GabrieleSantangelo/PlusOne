@@ -2165,6 +2165,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "plus-one-vcam"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "plus-one-windows"
 version = "0.1.0"
 dependencies = [

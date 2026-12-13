@@ -15,7 +15,8 @@ use i18n::tr;
 use plus_one_windows::display::{self, Report};
 use plus_one_windows::settings::{self, Settings, QUALITIES};
 use plus_one_windows::speakers::{self, Problem};
-use plus_one_windows::{capture, config, link, pairing};
+use plus_one_windows::webcam::{self, State as Webcam};
+use plus_one_windows::{camera, capture, config, link, pairing};
 use plusone_link::{Node, Session};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +59,10 @@ struct Controller {
     screen_on: AtomicBool,
     sound: Mutex<Sound>,
     sound_stop: Mutex<Option<Arc<AtomicBool>>>,
+    webcam: Mutex<Option<Webcam>>,
+    webcam_problem: Mutex<String>,
+    webcam_stop: Mutex<Option<Arc<AtomicBool>>>,
+    installing: AtomicBool,
 }
 
 /// Seconds, or until stop.
@@ -130,7 +135,9 @@ impl Controller {
         let node = {
             let mut node = self.node.lock().unwrap();
             if node.is_none() {
-                *node = Some(link::node()?);
+                let made = link::node()?;
+                camera::serve(&made);
+                *node = Some(made);
             }
             node.clone().unwrap()
         };
@@ -148,6 +155,57 @@ impl Controller {
     fn set_sound(&self, sound: Sound) {
         *self.sound.lock().unwrap() = sound;
         self.repaint();
+    }
+
+    fn webcam_on(&self) -> bool {
+        self.webcam_stop.lock().unwrap().is_some()
+    }
+
+    fn webcam(&self) -> Option<Webcam> {
+        self.webcam.lock().unwrap().clone()
+    }
+
+    fn set_webcam(&self, state: Option<Webcam>) {
+        *self.webcam.lock().unwrap() = state;
+        self.repaint();
+    }
+
+    fn stop_webcam(&self) {
+        if let Some(stop) = self.webcam_stop.lock().unwrap().take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        self.set_webcam(None);
+    }
+
+    /// The webcam there, fed from the tablet whenever a program watches it.
+    fn start_webcam(self: &Arc<Self>) {
+        let stop = {
+            let mut slot = self.webcam_stop.lock().unwrap();
+            if slot.is_some() {
+                return;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            *slot = Some(stop.clone());
+            stop
+        };
+        self.webcam_problem.lock().unwrap().clear();
+        self.set_webcam(Some(Webcam::Idle));
+        let me = self.clone();
+        std::thread::Builder::new().name("webcam".into()).spawn(move || {
+            let result = webcam::run(&|| stop.load(Ordering::SeqCst),
+                                     &|| { let settings = me.settings.lock().unwrap().clone(); me.session(&settings) },
+                                     &|| me.settings.lock().unwrap().camera_facing.clone(),
+                                     &|state| me.set_webcam(Some(state)));
+            if let Err(e) = result {
+                *me.webcam_problem.lock().unwrap() = e;
+            }
+            let mut slot = me.webcam_stop.lock().unwrap();
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &stop)) {
+                *slot = None;
+            }
+            drop(slot);
+            me.set_webcam(None);
+        }).ok();
     }
 
     fn stop_sound(&self) {
@@ -185,7 +243,7 @@ impl Controller {
                 };
                 let playing = me.clone();
                 let result = speakers::run(session.clone(), stop.clone(), || playing.set_sound(Sound::Playing));
-                if !me.screen_on.load(Ordering::SeqCst) && stop.load(Ordering::SeqCst) {
+                if !me.screen_on.load(Ordering::SeqCst) && !me.webcam_on() && stop.load(Ordering::SeqCst) {
                     session.close();
                 }
                 if stop.load(Ordering::SeqCst) {
@@ -235,8 +293,8 @@ impl Controller {
         self.screen_on.store(true, Ordering::SeqCst);
         let result = display::run(session.clone(), options, stop, reporter);
         self.screen_on.store(false, Ordering::SeqCst);
-        // The session stays while the speakers use it.
-        if !self.sound_on() {
+        // The session stays while the speakers or the webcam use it.
+        if !self.sound_on() && !self.webcam_on() {
             session.close();
         }
         result
@@ -402,6 +460,9 @@ impl App {
         if controller.settings.lock().unwrap().speakers {
             controller.start_sound();
         }
+        if controller.settings.lock().unwrap().camera && webcam::installed().is_some() {
+            controller.start_webcam();
+        }
         App {
             controller, page: Page::Screen, pairing: None, monitors: capture::monitors().unwrap_or_default(),
             monitors_at: Instant::now(), login: settings::starts_at_login(), quitting, tray_toggle, tray_sound, _tray: tray,
@@ -440,6 +501,7 @@ impl App {
                 quitting.store(true, Ordering::SeqCst);
                 controller.stop();
                 controller.stop_sound();
+                controller.stop_webcam();
                 // The second screen's threads let go of the pen and fingers.
                 let started = Instant::now();
                 while controller.busy() && started.elapsed() < Duration::from_secs(2) {
@@ -496,7 +558,7 @@ impl App {
                               (Page::General, tr("General"))] {
             let on = match page {
                 Page::Screen => self.controller.busy(),
-                Page::Devices => self.controller.sound() == Sound::Playing,
+                Page::Devices => self.controller.sound() == Sound::Playing || self.controller.webcam() == Some(Webcam::Live),
                 _ => false,
             };
             let mark = if on { "  •" } else { "" };
@@ -635,7 +697,86 @@ impl App {
             }
             ui.label(RichText::new(tr("The PC still plays on its own speakers too: mute it to hear the sound on the tablet alone. The PC's volume sets the tablet's.")).small().weak());
         });
-        group(ui, tr("Camera and microphone"), |ui| {
+        let red = Color32::from_rgb(0xe0, 0x1b, 0x24);
+        let green = Color32::from_rgb(0x26, 0xa2, 0x69);
+        group(ui, tr("Camera"), |ui| {
+            if webcam::installed().is_none() {
+                ui.label(tr("The tablet's camera as this PC's webcam, in every program. It is installed once; Windows asks for permission."));
+                if self.controller.installing.load(Ordering::SeqCst) {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tr("Installing…"));
+                    });
+                } else if ui.button(tr("Install the webcam")).clicked() {
+                    let me = self.controller.clone();
+                    me.installing.store(true, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        let result = webcam::install();
+                        me.installing.store(false, Ordering::SeqCst);
+                        match result {
+                            Ok(()) => {
+                                set_camera(&me, true);
+                            }
+                            Err(e) => *me.webcam_problem.lock().unwrap() = e,
+                        }
+                        me.repaint();
+                    });
+                }
+                let problem = self.controller.webcam_problem.lock().unwrap().clone();
+                if !problem.is_empty() {
+                    ui.label(RichText::new(problem).color(red));
+                }
+                return;
+            }
+            if ui.checkbox(&mut s.camera, tr("The tablet's camera as a webcam")).changed() {
+                set_camera(&self.controller, s.camera);
+            }
+            ui.horizontal(|ui| {
+                ui.label(tr("Camera"));
+                let before = s.camera_facing.clone();
+                egui::ComboBox::from_id_salt("facing").selected_text(if s.camera_facing == "back" { tr("Back") } else { tr("Front") })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.camera_facing, "front".to_owned(), tr("Front"));
+                        ui.selectable_value(&mut s.camera_facing, "back".to_owned(), tr("Back"));
+                    });
+                if s.camera_facing != before {
+                    let mut settings = self.controller.settings.lock().unwrap();
+                    settings.camera_facing = s.camera_facing.clone();
+                    settings.save();
+                }
+            });
+            match self.controller.webcam() {
+                None => {
+                    let problem = self.controller.webcam_problem.lock().unwrap().clone();
+                    if !problem.is_empty() {
+                        ui.label(RichText::new(problem).color(red));
+                    }
+                }
+                Some(Webcam::Idle) => {
+                    ui.label(tr("Ready: it turns on when a program uses it"));
+                }
+                Some(Webcam::Connecting(why)) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tr("A program uses it: reaching the tablet…"));
+                    });
+                    if !why.is_empty() {
+                        ui.label(RichText::new(why).small().weak());
+                    }
+                }
+                Some(Webcam::Live) => {
+                    ui.label(RichText::new(tr("The tablet's camera goes to the program")).color(green));
+                }
+                Some(Webcam::Refused(reason)) if reason == "off" => {
+                    ui.label(RichText::new(tr("The camera is off on the tablet: turn it on in Plus One there, under For the PC.")).color(red));
+                }
+                Some(Webcam::Refused(reason)) => {
+                    ui.label(RichText::new(tr("The tablet said no ({reason})").replace("{reason}", &reason)).color(red));
+                }
+            }
+            ui.label(RichText::new(tr("In Teams, Zoom or the browser, choose the webcam “Plus One (tablet)”.")).small().weak());
+        });
+        group(ui, tr("Microphone"), |ui| {
             ui.label(RichText::new(tr("Coming soon on Windows.")).small().weak());
         });
     }
@@ -798,6 +939,20 @@ impl PairState {
     }
 }
 
+/// The webcam on or off, remembered.
+fn set_camera(controller: &Arc<Controller>, on: bool) {
+    {
+        let mut settings = controller.settings.lock().unwrap();
+        settings.camera = on;
+        settings.save();
+    }
+    if on {
+        controller.start_webcam();
+    } else {
+        controller.stop_webcam();
+    }
+}
+
 /// The speakers on or off, remembered.
 fn set_speakers(controller: &Arc<Controller>, on: bool) {
     {
@@ -873,6 +1028,8 @@ fn main() -> eframe::Result {
         status: Mutex::new(Status::Idle), detail: Mutex::new(String::new()), stop: Mutex::new(None),
         settings: Mutex::new(Settings::load()), ctx: Mutex::new(None), node: Mutex::new(None), connecting: Mutex::new(()),
         screen_on: AtomicBool::new(false), sound: Mutex::new(Sound::Off), sound_stop: Mutex::new(None),
+        webcam: Mutex::new(None), webcam_problem: Mutex::new(String::new()), webcam_stop: Mutex::new(None),
+        installing: AtomicBool::new(false),
     });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

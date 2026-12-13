@@ -23,6 +23,22 @@ pub fn tr(text: &'static str) -> &'static str {
     match text {
         "Second screen" => "Secondo schermo",
         "For the PC" => "Per il PC",
+        "Camera" => "Fotocamera",
+        "Microphone" => "Microfono",
+        "Front" => "Frontale",
+        "Back" => "Posteriore",
+        "The tablet's camera as this PC's webcam, in every program. It is installed once; Windows asks for permission." =>
+            "La fotocamera del tablet come webcam del PC, in tutti i programmi. Si installa una volta; Windows chiede il permesso.",
+        "Installing…" => "Installazione…",
+        "Install the webcam" => "Installa la webcam",
+        "The tablet's camera as a webcam" => "La fotocamera del tablet come webcam",
+        "Ready: it turns on when a program uses it" => "Pronta: si accende quando un programma la usa",
+        "A program uses it: reaching the tablet…" => "Un programma la usa: collegamento al tablet…",
+        "The tablet's camera goes to the program" => "La fotocamera del tablet va al programma",
+        "The camera is off on the tablet: turn it on in Plus One there, under For the PC." =>
+            "Sul tablet la fotocamera è spenta: accendila in Plus One, sotto Per il PC.",
+        "In Teams, Zoom or the browser, choose the webcam “Plus One (tablet)”." =>
+            "In Teams, Zoom o nel browser scegli la webcam “Plus One (tablet)”.",
         "Speakers" => "Casse",
         "Tablet speakers" => "Casse del tablet",
         "The PC's sound on the tablet" => "Il suono del PC sul tablet",

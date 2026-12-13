@@ -9,6 +9,10 @@
 //!   plusone monitors                  the monitors that can be shown
 //!   plusone encoders                  the GPU's H.264 encoders
 //!   plusone speakers [--address ...]  the PC's sound on the tablet only
+//!   plusone camera [--back] [--1080p] [--seconds N] [--snapshot FILE.bmp]
+//!                                     the tablet's camera received and decoded here
+//!   plusone install-camera            (as administrator) the webcam's part Windows loads
+//!   plusone webcam [--back]           the tablet's camera as this PC's webcam
 //!   plusone [display] [options]       the desktop on the tablet
 //!       --address IP[:PORT]  where the tablet is (else: where it was, mDNS)
 //!       --tablet-id ID       which paired tablet (when there are several)
@@ -20,7 +24,7 @@
 //!       --no-touch           the tablet's pen and fingers not used
 //!       --speakers           the PC's sound on the tablet too
 
-use plus_one_windows::{capture, config, display, encode, link, mf, pairing, speakers};
+use plus_one_windows::{webcam, camera, capture, config, display, encode, link, mf, pairing, speakers};
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -163,6 +167,53 @@ fn display(args: &[String]) -> Result<(), String> {
     result
 }
 
+fn camera_test(args: &[String]) -> Result<(), String> {
+    let address = value(args, "--address").map(|a| link::parse_address(&a)).transpose()?;
+    let (fingerprint, name) = link::tablet(value(args, "--tablet-id").as_deref())?;
+    let seconds = number(args, "--seconds", 10)?;
+    let options = camera::Options::new(if args.iter().any(|a| a == "--back") { "back" } else { "front" },
+                                       args.iter().any(|a| a == "--1080p"));
+    let node = link::node()?;
+    camera::serve(&node);
+    println!("Looking for {name}...");
+    let session = link::connect(&node, &fingerprint, address)?;
+    let stop = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let (mut count, mut last) = (0u32, None);
+    let mut second = std::time::Instant::now();
+    let result = camera::run(session.clone(), &options, &|| stop.load(std::sync::atomic::Ordering::SeqCst), |a| println!("The camera: {a:?}"), |picture| {
+        count += 1;
+        if second.elapsed().as_secs() >= 1 {
+            println!("{count} pictures, {}x{}", picture.width, picture.height);
+            second = std::time::Instant::now();
+        }
+        last = Some(picture);
+        if started.elapsed().as_secs() >= seconds as u64 {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }).map_err(|e| e.to_string());
+    if let (Some(path), Some(picture)) = (value(args, "--snapshot"), last.as_ref()) {
+        std::fs::write(&path, camera::bmp(picture)).map_err(|e| format!("{path}: {e}"))?;
+        println!("The last picture: {path}");
+    }
+    session.close();
+    node.close();
+    result
+}
+
+fn webcam_run(args: &[String]) -> Result<(), String> {
+    let address = value(args, "--address").map(|a| link::parse_address(&a)).transpose()?;
+    let (fingerprint, name) = link::tablet(value(args, "--tablet-id").as_deref())?;
+    let facing = if args.iter().any(|a| a == "--back") { "back" } else { "front" };
+    let node = link::node()?;
+    camera::serve(&node);
+    println!("The webcam \"{}\" is there while this runs; Ctrl+C ends it.", webcam::NAME);
+    let result = webcam::run(&|| false, &|| link::connect(&node, &fingerprint, address), &|| facing.to_owned(),
+                             &|state| println!("{name}: {state:?}"));
+    node.close();
+    result
+}
+
 fn sound(args: &[String]) -> Result<(), String> {
     let address = value(args, "--address").map(|a| link::parse_address(&a)).transpose()?;
     let (fingerprint, name) = link::tablet(value(args, "--tablet-id").as_deref())?;
@@ -204,6 +255,43 @@ fn main() {
             Ok(())
         }
         Some("speakers") => sound(&args[1..]),
+        Some("camera") => camera_test(&args[1..]),
+        Some("webcam") => webcam_run(&args[1..]),
+        Some("webcam-pattern") => (|| -> Result<(), String> {
+            // Bars into the camera while a program watches it (no tablet): a test of the DLL's side.
+            let _camera = webcam::VirtualCamera::new()?;
+            let started = std::time::Instant::now();
+            let mut shared = None;
+            while started.elapsed().as_secs() < number(&args, "--seconds", 15)? as u64 {
+                if shared.is_none() {
+                    shared = plus_one_windows::vcam_shared::Shared::open().ok();
+                }
+                if let Some((w, h)) = shared.as_ref().and_then(|s| s.wanted()) {
+                    let mut p = camera::Nv12::black(w, h);
+                    let t = started.elapsed().as_millis() as usize / 33;
+                    for y in 0..h {
+                        for x in 0..w {
+                            p.data[y * w + x] = (((x + t * 4) * 8 / w) * 30 + 16) as u8;
+                        }
+                    }
+                    shared.as_ref().unwrap().write(w, h, &p.data);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(33));
+            }
+            Ok(())
+        })(),
+        Some("webcams") => webcam::list().map(|names| names.iter().for_each(|n| println!("{n}"))),
+        Some("webcam-peek") => {
+            let seconds = number(&args, "--seconds", 5).unwrap_or(5) as u64;
+            webcam::peek(webcam::NAME, seconds).and_then(|(count, last)| {
+                println!("{count} pictures in {seconds} s");
+                match (value(&args, "--snapshot"), last) {
+                    (Some(path), Some(p)) => std::fs::write(&path, camera::bmp(&p)).map_err(|e| e.to_string()),
+                    _ => Ok(()),
+                }
+            })
+        }
+        Some("install-camera") => webcam::install_here().map(|path| println!("Installed: {}", path.display())),
         Some("display") => display(&args[1..]),
         _ => display(&args),
     };
