@@ -6,6 +6,7 @@
 //!   plusone tablets                   the paired tablets
 //!   plusone forget <id>               forget one
 //!   plusone monitors                  the monitors that can be shown
+//!   plusone encoders                  the GPU's H.264 encoders
 //!   plusone [display] [options]       the desktop on the tablet
 //!       --address IP[:PORT]  where the tablet is (else: where it was, mDNS)
 //!       --tablet-id ID       which paired tablet (when there are several)
@@ -22,6 +23,7 @@ mod display;
 mod encode;
 mod input;
 mod link;
+mod mf;
 mod pairing;
 
 use std::io::Write;
@@ -87,7 +89,8 @@ fn bench(args: &[String]) -> Result<(), String> {
     let content = encode::content_rect((monitor.width(), monitor.height()), size);
     println!("{} {}x{} into {}x{} at {:?}", monitor.name, monitor.width(), monitor.height(), size.0, size.1, content);
     let mut capture = capture::Capture::new(monitor)?;
-    let mut encoder = encode::H264::new(8000, 60.0)?;
+    let mut encoder = encode::Encoder::new(size.0, size.1, 60, 8000)?;
+    println!("encoder: {}", encoder.name());
     let mut picture = encode::I420::new(size.0, size.1);
     let (mut grabbed, mut converted, mut encoded, mut bytes, mut keys) = (Vec::new(), Vec::new(), Vec::new(), 0usize, 0);
     let started = std::time::Instant::now();
@@ -105,12 +108,19 @@ fn bench(args: &[String]) -> Result<(), String> {
         if frames % 30 == 0 {
             encoder.keyframe();
         }
-        if let Some((data, key)) = encoder.encode(&picture)? {
+        for (data, key, _) in encoder.encode(&picture, 0)? {
+            if bytes == 0 && !(data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1])) {
+                return Err(format!("the encoder's output is not Annex B: {:02x?}", &data[..data.len().min(8)]));
+            }
+            if key {
+                // A keyframe the tablet can start from: SPS (7) and PPS (8) before the IDR (5).
+                let types: Vec<u8> = data.windows(4).filter(|w| w[..3] == [0, 0, 1]).map(|w| w[3] & 0x1f).collect();
+                if !(types.contains(&7) && types.contains(&8) && types.contains(&5)) {
+                    return Err(format!("a keyframe without its SPS and PPS: NAL units {types:?}"));
+                }
+            }
             bytes += data.len();
             keys += key as usize;
-            if frames == 0 && !data.starts_with(&[0, 0, 0, 1]) {
-                return Err("the encoder's output is not Annex B".into());
-            }
         }
         encoded.push(t.elapsed().as_secs_f64() * 1000.0);
         frames += 1;
@@ -161,6 +171,11 @@ fn main() {
         }),
         Some("monitors") => monitors(),
         Some("bench") => bench(&args),
+        Some("encoders") => mf::encoders().map(|list| {
+            for (name, _) in list {
+                println!("{name}");
+            }
+        }),
         Some("help") | Some("--help") | Some("-h") => {
             println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!"))
                 .map(|l| l.trim_start_matches("//!").strip_prefix(' ').unwrap_or("")).collect::<Vec<_>>().join("\n"));

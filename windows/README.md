@@ -6,7 +6,7 @@ and protocol as on Linux: Plus One's app on the tablet needs nothing new.
 Status: a command-line prototype. It pairs, finds the tablet, and streams a
 monitor to it with the pen and touch coming back as Windows' own pen and
 touch. Not yet: a window and a tray icon, a virtual monitor of its own,
-hardware encoding, the camera, the microphone, the speakers, signing.
+the camera, the microphone, the speakers, signing.
 
 ## Build
 
@@ -29,6 +29,7 @@ plusone monitors               the monitors that can be shown
 plusone                        the desktop on the tablet (Ctrl+C ends it)
 plusone --monitor 1 --fps 30   another monitor, fewer frames
 plusone bench                  capture and encoding measured here, no tablet needed
+plusone encoders               the GPU's H.264 encoders (PLUSONE_ENCODER=intel, nvidia or software picks)
 ```
 
 The tablet is found where it was last, else by mDNS on the same network;
@@ -51,7 +52,7 @@ monitor is mirrored.
 | Link (sessions, TLS, QUIC, mDNS) | `link/core`, in this process (`link.rs`) | the same crate, as `plus-one-link` |
 | Pairing | `pairing.rs` | `plusone/link/link.py` |
 | Picture | DXGI Desktop Duplication (`capture.rs`) | Mutter's virtual monitor, PipeWire |
-| Encoding | OpenH264, software (`encode.rs`) | GStreamer: Intel, NVENC, VA-API, x264 |
+| Encoding | the GPU's through Media Foundation (`mf.rs`: Quick Sync, NVENC, AMF), else OpenH264 (`encode.rs`) | GStreamer: Intel, NVENC, VA-API, x264 |
 | Pen and fingers | synthetic pointer injection (`input.rs`) | uhid, Mutter's remote desktop |
 
 `link/core` builds on Windows through `sys/windows.rs`: a channel's message

@@ -12,7 +12,7 @@
 //! - "display/input" (input): the fingers and the pen in (input.rs).
 
 use crate::capture::{self, Capture, Monitor};
-use crate::encode::{self, H264, I420};
+use crate::encode::{self, Encoder, I420};
 use crate::input::{self, Injector, Mapping};
 use plusone_link::session::grouped::HEAD;
 use plusone_link::session::MAX_DATAGRAM;
@@ -233,10 +233,11 @@ fn stream(channels: &Channels, shared: &Shared, session: &Session, monitor: Moni
         Err(e) => return fail(e),
     };
     let mut kbps = shared.kbps_wanted.load(Ordering::SeqCst);
-    let mut encoder = match H264::new(kbps, fps as f32) {
+    let mut encoder = match Encoder::new(size.0 as usize, size.1 as usize, fps, kbps) {
         Ok(encoder) => encoder,
         Err(e) => return fail(format!("H.264: {e}")),
     };
+    eprintln!("display: encoding with {}", encoder.name());
     let mut picture = I420::new(size.0 as usize, size.1 as usize);
     let mut scratch = capture::Frame { width: 0, height: 0, stride: 0, data: Vec::new() };
     let period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
@@ -277,7 +278,7 @@ fn stream(channels: &Channels, shared: &Shared, session: &Session, monitor: Moni
             continue;
         }
         let wanted = shared.kbps_wanted.load(Ordering::SeqCst);
-        if wanted.abs_diff(kbps) * 4 > kbps {
+        if wanted != kbps {
             match encoder.set_kbps(wanted) {
                 Ok(()) => kbps = wanted,
                 Err(e) => return fail(format!("H.264: {e}")),
@@ -291,14 +292,30 @@ fn stream(channels: &Channels, shared: &Shared, session: &Session, monitor: Moni
         let mut shown = scratch_with_pointer(&scratch, pointer);
         encode::convert(&shown, &mut picture, content);
         shown.data.clear();
-        let (data, key) = match encoder.encode(&picture) {
-            Ok(Some(out)) => out,
-            Ok(None) => continue,
+        let frames = match encoder.encode(&picture, captured) {
+            Ok(frames) => frames,
             Err(e) => return fail(format!("H.264: {e}")),
         };
         encoded_ms.push(started.elapsed().as_secs_f64() * 1000.0);
         pointer_drawn = pointer;
         last_sent = Instant::now();
+        for (data, key, captured) in frames {
+            if let Err(e) = send_frame(channels, shared, payload, &data, key, captured) {
+                return fail(e);
+            }
+        }
+        if logged.elapsed() > Duration::from_secs(30) && !encoded_ms.is_empty() {
+            encoded_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            eprintln!("display: {} frames in 30 s, converted and encoded in {:.1} ms (median), {} kbit/s",
+                      encoded_ms.len(), encoded_ms[encoded_ms.len() / 2], kbps);
+            encoded_ms.clear();
+            logged = Instant::now();
+        }
+    }
+}
+
+/// A frame to the tablet in its packets (each the frame's group on Video).
+fn send_frame(channels: &Channels, shared: &Shared, payload: usize, data: &[u8], key: bool, captured: i64) -> Result<(), String> {
         let number = shared.frame.fetch_add(1, Ordering::SeqCst) + 1;
         let count = data.len().div_ceil(payload);
         for (index, piece) in data.chunks(payload).enumerate() {
@@ -316,21 +333,14 @@ fn stream(channels: &Channels, shared: &Shared, session: &Session, monitor: Moni
                 channels.media.send(&packet)
             };
             if let Err(e) = sent {
-                return fail(format!("cannot send: {e}"));
+                return Err(format!("cannot send: {e}"));
             }
         }
         shared.sent_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         if key {
             *shared.last_key.lock().unwrap() = Some(Instant::now());
         }
-        if logged.elapsed() > Duration::from_secs(30) && !encoded_ms.is_empty() {
-            encoded_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            eprintln!("display: {} frames in 30 s, converted and encoded in {:.1} ms (median), {} kbit/s",
-                      encoded_ms.len(), encoded_ms[encoded_ms.len() / 2], kbps);
-            encoded_ms.clear();
-            logged = Instant::now();
-        }
-    }
+        Ok(())
 }
 
 fn scratch_with_pointer(frame: &capture::Frame, pointer: (i32, i32, bool)) -> capture::Frame {

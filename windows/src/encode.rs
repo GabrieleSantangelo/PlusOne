@@ -6,7 +6,7 @@
 //! MediaCodec takes them.
 
 use crate::capture::Frame;
-use openh264::encoder::{Encoder, EncoderConfig, FrameType, RateControlMode, UsageType};
+use openh264::encoder::{Encoder as OpenH264, EncoderConfig, FrameType, RateControlMode, UsageType};
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 
@@ -155,7 +155,7 @@ fn map(d: usize, dst: usize, src: usize) -> (usize, usize, u32) {
 }
 
 pub struct H264 {
-    encoder: Encoder,
+    encoder: OpenH264,
     fps: f32,
 }
 
@@ -172,7 +172,7 @@ impl H264 {
                 UsageType::CameraVideoRealTime
             })
             .set_multiple_thread_idc(std::env::var("PLUSONE_H264_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or(0));
-        let encoder = Encoder::with_api_config(OpenH264API::from_source(), config).map_err(|e| e.to_string())?;
+        let encoder = OpenH264::with_api_config(OpenH264API::from_source(), config).map_err(|e| e.to_string())?;
         Ok(H264 { encoder, fps })
     }
 
@@ -197,6 +197,64 @@ impl H264 {
     pub fn set_kbps(&mut self, kbps: u32) -> Result<(), String> {
         *self = H264::new(kbps, self.fps)?;
         Ok(())
+    }
+}
+
+/// The encoder used: the GPU's (Media Foundation) where there is one,
+/// else OpenH264. PLUSONE_ENCODER=software: OpenH264 always.
+pub enum Encoder {
+    Hardware(crate::mf::MfH264),
+    Software(H264, u32),
+}
+
+impl Encoder {
+    pub fn new(width: usize, height: usize, fps: u32, kbps: u32) -> Result<Encoder, String> {
+        if std::env::var("PLUSONE_ENCODER").as_deref() != Ok("software") {
+            match crate::mf::MfH264::new(width, height, fps, kbps) {
+                Ok(encoder) => return Ok(Encoder::Hardware(encoder)),
+                Err(e) => eprintln!("display: no hardware encoder ({e}): OpenH264"),
+            }
+        }
+        Ok(Encoder::Software(H264::new(kbps, fps as f32)?, kbps))
+    }
+
+    pub fn name(&self) -> String {
+        match self {
+            Encoder::Hardware(e) => e.name.clone(),
+            Encoder::Software(..) => "OpenH264 (software)".into(),
+        }
+    }
+
+    /// The frames encoded by now: (Annex B, keyframe, when captured).
+    pub fn encode(&mut self, picture: &I420, captured: i64) -> Result<Vec<crate::mf::Encoded>, String> {
+        match self {
+            Encoder::Hardware(e) => e.encode(picture, captured),
+            Encoder::Software(e, _) => Ok(e.encode(picture)?.map(|(data, key)| (data, key, captured)).into_iter().collect()),
+        }
+    }
+
+    pub fn keyframe(&mut self) {
+        match self {
+            Encoder::Hardware(e) => e.keyframe(),
+            Encoder::Software(e, _) => e.keyframe(),
+        }
+    }
+
+    pub fn set_kbps(&mut self, kbps: u32) -> Result<(), String> {
+        match self {
+            Encoder::Hardware(e) => {
+                e.set_kbps(kbps);
+                Ok(())
+            }
+            Encoder::Software(e, now) => {
+                // A new encoder for OpenH264: only for a change worth a keyframe.
+                if kbps.abs_diff(*now) * 4 > *now {
+                    e.set_kbps(kbps)?;
+                    *now = kbps;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
