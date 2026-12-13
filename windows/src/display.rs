@@ -38,6 +38,19 @@ const WIDTHS: [u32; 7] = [3840, 2560, 2304, 1920, 1680, 1440, 1280];
 const REFERENCE: u32 = 1920 * 1200;
 const MIN_KBPS: u32 = 800;
 
+/// What the window is told as the desktop goes.
+#[derive(Clone, Debug)]
+pub enum Report {
+    /// Shown: the monitor (its name, size), the picture's size, the tablet's screen.
+    Started { monitor: String, monitor_size: (u32, u32), size: (u32, u32), tablet: (u32, u32) },
+    /// The encoder in use.
+    Encoder(String),
+    /// The bitrate now (kbit/s), and frames the tablet lost in its last second.
+    Rate { kbps: u32, lost: u32 },
+}
+
+pub type Reporter = Arc<dyn Fn(Report) + Send + Sync>;
+
 pub struct Options {
     pub monitor: Option<usize>,
     pub fps: u32,
@@ -131,7 +144,7 @@ struct Shared {
 }
 
 /// The desktop on the tablet until it ends it, or stop is set. Blocking.
-pub fn run(session: Arc<Session>, options: Options, stop: Arc<AtomicBool>) -> Result<(), String> {
+pub fn run(session: Arc<Session>, options: Options, stop: Arc<AtomicBool>, report: Reporter) -> Result<(), String> {
     let channels = Arc::new(Channels::open(&session)?);
     let monitor = choose_monitor(options.monitor)?;
     channels.control.send(json!({"type": "display", "codecs": ["h264"]}).to_string().as_bytes()).map_err(|e| e.to_string())?;
@@ -147,6 +160,7 @@ pub fn run(session: Arc<Session>, options: Options, stop: Arc<AtomicBool>) -> Re
     eprintln!("display: {} ({}x{}) to the tablet's {}x{} at {:.0} Hz, sent as {}x{}, {} fps, {} kbit/s",
               monitor.name, monitor.width(), monitor.height(), tablet.0, tablet.1,
               reply["refresh"].as_f64().unwrap_or(0.0), size.0, size.1, options.fps, options.kbps);
+    report(Report::Started { monitor: monitor.name.clone(), monitor_size: (monitor.width(), monitor.height()), size, tablet });
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false), keyframe: AtomicBool::new(false), kbps_wanted: AtomicU32::new(options.kbps),
         frame: AtomicU32::new(0), sent_bytes: AtomicU64::new(0), last_key: Mutex::new(None),
@@ -159,9 +173,9 @@ pub fn run(session: Arc<Session>, options: Options, stop: Arc<AtomicBool>) -> Re
     };
 
     let listen = {
-        let (channels, shared) = (channels.clone(), shared.clone());
+        let (channels, shared, report) = (channels.clone(), shared.clone(), report.clone());
         std::thread::Builder::new().name("display-media".into())
-            .spawn(move || listen_media(&channels, &shared, epoch, options.kbps)).map_err(|e| e.to_string())?
+            .spawn(move || listen_media(&channels, &shared, epoch, options.kbps, &report)).map_err(|e| e.to_string())?
     };
     let touch = {
         let (channels, shared) = (channels.clone(), shared.clone());
@@ -170,10 +184,10 @@ pub fn run(session: Arc<Session>, options: Options, stop: Arc<AtomicBool>) -> Re
             .spawn(move || listen_input(&channels, &shared, mapping, on)).map_err(|e| e.to_string())?
     };
     let stream = {
-        let (channels, shared, session) = (channels.clone(), shared.clone(), session.clone());
+        let (channels, shared, session, report) = (channels.clone(), shared.clone(), session.clone(), report.clone());
         let fps = options.fps;
         std::thread::Builder::new().name("display-stream".into())
-            .spawn(move || stream(&channels, &shared, &session, monitor, size, content, fps, epoch)).map_err(|e| e.to_string())?
+            .spawn(move || stream(&channels, &shared, &session, monitor, size, content, fps, epoch, &report)).map_err(|e| e.to_string())?
     };
 
     // The control channel: the acks, until the tablet ends it or stop.
@@ -223,7 +237,7 @@ pub fn run(session: Arc<Session>, options: Options, stop: Arc<AtomicBool>) -> Re
 
 #[allow(clippy::too_many_arguments)]
 fn stream(channels: &Channels, shared: &Shared, session: &Session, monitor: Monitor, size: (u32, u32),
-          content: (usize, usize, usize, usize), fps: u32, epoch: Instant) {
+          content: (usize, usize, usize, usize), fps: u32, epoch: Instant, report: &Reporter) {
     let fail = |why: String| {
         eprintln!("display: {why}");
         shared.stop.store(true, Ordering::SeqCst);
@@ -238,6 +252,7 @@ fn stream(channels: &Channels, shared: &Shared, session: &Session, monitor: Moni
         Err(e) => return fail(format!("H.264: {e}")),
     };
     eprintln!("display: encoding with {}", encoder.name());
+    report(Report::Encoder(encoder.name()));
     let mut picture = I420::new(size.0 as usize, size.1 as usize);
     let mut scratch = capture::Frame { width: 0, height: 0, stride: 0, data: Vec::new() };
     let period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
@@ -353,7 +368,7 @@ fn scratch_with_pointer(frame: &capture::Frame, pointer: (i32, i32, bool)) -> ca
 
 /// PING, KEYFRAME and STATS from the tablet; the bitrate follows its
 /// reports (lower while frames are lost, up again slowly while not).
-fn listen_media(channels: &Channels, shared: &Shared, epoch: Instant, most: u32) {
+fn listen_media(channels: &Channels, shared: &Shared, epoch: Instant, most: u32, report: &Reporter) {
     let mut buf = vec![0u8; 2048];
     let mut kbps = most;
     let mut calm = 0u32;
@@ -392,6 +407,7 @@ fn listen_media(channels: &Channels, shared: &Shared, epoch: Instant, most: u32)
                         calm = 0;
                     }
                 }
+                report(Report::Rate { kbps, lost });
                 if kbps != shared.kbps_wanted.load(Ordering::SeqCst) {
                     shared.kbps_wanted.store(kbps, Ordering::SeqCst);
                 }

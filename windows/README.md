@@ -3,10 +3,11 @@
 The tablet's screen, S Pen and fingers for a Windows PC, over the same link
 and protocol as on Linux: Plus One's app on the tablet needs nothing new.
 
-Status: a command-line prototype. It pairs, finds the tablet, and streams a
-monitor to it with the pen and touch coming back as Windows' own pen and
-touch. Not yet: a window and a tray icon, a virtual monitor of its own,
-the camera, the microphone, the speakers, signing.
+Status: a first version. It pairs, finds the tablet, and streams a monitor
+to it with the pen and touch coming back as Windows' own pen and touch,
+from a window and a tray icon (in Italian or English) or the command line.
+Not yet: a virtual monitor of its own, the camera, the microphone, the
+speakers, signing.
 
 ## Build
 
@@ -18,7 +19,12 @@ cd windows
 cargo build --release
 ```
 
-The program is `target\release\plusone.exe`.
+The app is `target\release\plusone-app.exe` (a window and a tray icon:
+the second screen on or off, which monitor, quality and frames, touch and
+pen, the paired tablets and pairing a new one, starting with Windows). The
+command line is `target\release\plusone.exe`.
+
+Closing the window leaves Plus One in the tray; Exit there ends it.
 
 ## Use
 

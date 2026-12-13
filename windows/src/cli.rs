@@ -1,4 +1,5 @@
-//! Plus One on Windows (a first version, from the command line): the
+//! Plus One on Windows from the command line (plusone.exe; the window
+//! and the tray icon are plusone-app.exe): the
 //! tablet paired, then the desktop shown on it with its pen and fingers as
 //! Windows' own, over the same link and protocol as on Linux.
 //!
@@ -17,14 +18,7 @@
 //!       --size WxH           the picture's size (else the tablet's proportions)
 //!       --no-touch           the tablet's pen and fingers not used
 
-mod capture;
-mod config;
-mod display;
-mod encode;
-mod input;
-mod link;
-mod mf;
-mod pairing;
+use plus_one_windows::{capture, config, display, encode, link, mf, pairing};
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -149,7 +143,7 @@ fn display(args: &[String]) -> Result<(), String> {
     let session = link::connect(&node, &fingerprint, address)?;
     println!("Connected to {name} ({}). The desktop goes to the tablet; Ctrl+C ends it.", session.path().unwrap_or_default());
     let stop = Arc::new(AtomicBool::new(false));
-    let result = display::run(session.clone(), options, stop);
+    let result = display::run(session.clone(), options, stop, Arc::new(|_| {}));
     session.close();
     node.close();
     result
@@ -177,7 +171,7 @@ fn main() {
             }
         }),
         Some("help") | Some("--help") | Some("-h") => {
-            println!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!"))
+            println!("{}", include_str!("cli.rs").lines().take_while(|l| l.starts_with("//!"))
                 .map(|l| l.trim_start_matches("//!").strip_prefix(' ').unwrap_or("")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
