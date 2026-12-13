@@ -8,6 +8,7 @@
 //!   plusone forget <id>               forget one
 //!   plusone monitors                  the monitors that can be shown
 //!   plusone encoders                  the GPU's H.264 encoders
+//!   plusone speakers [--address ...]  the PC's sound on the tablet only
 //!   plusone [display] [options]       the desktop on the tablet
 //!       --address IP[:PORT]  where the tablet is (else: where it was, mDNS)
 //!       --tablet-id ID       which paired tablet (when there are several)
@@ -17,8 +18,9 @@
 //!       --kbps N             the bitrate at most (8000 for 1920x1200)
 //!       --size WxH           the picture's size (else the tablet's proportions)
 //!       --no-touch           the tablet's pen and fingers not used
+//!       --speakers           the PC's sound on the tablet too
 
-use plus_one_windows::{capture, config, display, encode, link, mf, pairing};
+use plus_one_windows::{capture, config, display, encode, link, mf, pairing, speakers};
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -143,7 +145,33 @@ fn display(args: &[String]) -> Result<(), String> {
     let session = link::connect(&node, &fingerprint, address)?;
     println!("Connected to {name} ({}). The desktop goes to the tablet; Ctrl+C ends it.", session.path().unwrap_or_default());
     let stop = Arc::new(AtomicBool::new(false));
-    let result = display::run(session.clone(), options, stop, Arc::new(|_| {}));
+    let sound = args.iter().any(|a| a == "--speakers").then(|| {
+        let (session, stop) = (session.clone(), stop.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = speakers::run(session, stop, || {}) {
+                eprintln!("speakers: {e}");
+            }
+        })
+    });
+    let result = display::run(session.clone(), options, stop.clone(), Arc::new(|_| {}));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(sound) = sound {
+        let _ = sound.join();
+    }
+    session.close();
+    node.close();
+    result
+}
+
+fn sound(args: &[String]) -> Result<(), String> {
+    let address = value(args, "--address").map(|a| link::parse_address(&a)).transpose()?;
+    let (fingerprint, name) = link::tablet(value(args, "--tablet-id").as_deref())?;
+    let node = link::node()?;
+    println!("Looking for {name}...");
+    let session = link::connect(&node, &fingerprint, address)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let result = speakers::run(session.clone(), stop, || println!("The PC's sound plays on {name}; Ctrl+C ends it."))
+        .map_err(|e| e.to_string());
     session.close();
     node.close();
     result
@@ -175,6 +203,7 @@ fn main() {
                 .map(|l| l.trim_start_matches("//!").strip_prefix(' ').unwrap_or("")).collect::<Vec<_>>().join("\n"));
             Ok(())
         }
+        Some("speakers") => sound(&args[1..]),
         Some("display") => display(&args[1..]),
         _ => display(&args),
     };

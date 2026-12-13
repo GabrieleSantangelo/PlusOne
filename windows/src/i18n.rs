@@ -22,6 +22,19 @@ pub fn tr(text: &'static str) -> &'static str {
     }
     match text {
         "Second screen" => "Secondo schermo",
+        "For the PC" => "Per il PC",
+        "Speakers" => "Casse",
+        "Tablet speakers" => "Casse del tablet",
+        "The PC's sound on the tablet" => "Il suono del PC sul tablet",
+        "The PC's sound goes to the tablet" => "Il suono del PC va al tablet",
+        "Waiting for the tablet…" => "In attesa del tablet…",
+        "The speakers are off on the tablet: turn them on in Plus One there, under For the PC." =>
+            "Sul tablet le casse sono spente: accendile in Plus One, sotto Per il PC.",
+        "The tablet said no ({reason})" => "Il tablet ha detto no ({reason})",
+        "The PC still plays on its own speakers too: mute it to hear the sound on the tablet alone. The PC's volume sets the tablet's." =>
+            "Il PC suona anche dalle sue casse: silenzialo per sentire il suono solo sul tablet. Il volume del PC regola quello del tablet.",
+        "Camera and microphone" => "Fotocamera e microfono",
+        "Coming soon on Windows." => "Presto anche su Windows.",
         "Tablets" => "Tablet",
         "General" => "Generale",
         "Use as second screen" => "Usa come secondo schermo",

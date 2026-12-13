@@ -53,7 +53,7 @@ pub fn tablet(which: Option<&str>) -> Result<(String, String), String> {
 /// A session with the paired tablet `fingerprint`: at `address` if given,
 /// else where it was last, else wherever mDNS finds it.
 pub fn connect(node: &Node, fingerprint: &str, address: Option<SocketAddr>) -> Result<Arc<Session>, String> {
-    if let Some(session) = node.session(fingerprint) {
+    if let Some(session) = node.session(fingerprint).filter(|s| !s.is_closed()) {
         return Ok(session);
     }
     let mut tried = Vec::new();

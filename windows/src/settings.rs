@@ -19,11 +19,13 @@ pub struct Settings {
     pub touch: bool,
     /// Where the tablet is, when the network does not say (mDNS blocked).
     pub address: String,
+    /// The PC's sound on the tablet's speakers whenever the tablet is there.
+    pub speakers: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { tablet: None, monitor: None, quality: 0, fps: 60, touch: true, address: String::new() }
+        Settings { tablet: None, monitor: None, quality: 0, fps: 60, touch: true, address: String::new(), speakers: false }
     }
 }
 
@@ -42,13 +44,14 @@ impl Settings {
             fps: v["fps"].as_u64().map_or(d.fps, |f| if f <= 30 { 30 } else { 60 }),
             touch: v["touch"].as_bool().unwrap_or(d.touch),
             address: v["address"].as_str().unwrap_or("").to_owned(),
+            speakers: v["speakers"].as_bool().unwrap_or(d.speakers),
         }
     }
 
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(config::folder());
         let v = json!({"tablet": self.tablet, "monitor": self.monitor, "quality": self.quality, "fps": self.fps,
-                       "touch": self.touch, "address": self.address});
+                       "touch": self.touch, "address": self.address, "speakers": self.speakers});
         let _ = std::fs::write(path(), v.to_string());
     }
 

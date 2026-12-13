@@ -3,7 +3,8 @@
 //! tablets, general settings), each page with its button and settings;
 //! pairing in a window of its own, with the code both screens show. An
 //! icon in the notification area keeps it ready once the window is closed:
-//! the second screen on and off from there, Exit to end it.
+//! the second screen and the speakers on and off from there, Exit to end it.
+//! The second screen and the speakers share one session with the tablet.
 
 #![windows_subsystem = "windows"]
 
@@ -13,7 +14,9 @@ use eframe::egui::{self, Color32, RichText};
 use i18n::tr;
 use plus_one_windows::display::{self, Report};
 use plus_one_windows::settings::{self, Settings, QUALITIES};
+use plus_one_windows::speakers::{self, Problem};
 use plus_one_windows::{capture, config, link, pairing};
+use plusone_link::{Node, Session};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -30,13 +33,39 @@ enum Status {
     Failed(String),
 }
 
-/// The second screen, started and stopped from the window or the tray.
+/// The speakers, as the window shows them.
+#[derive(Clone, Debug, PartialEq)]
+enum Sound {
+    Off,
+    /// Looking for the tablet (why not yet, if known).
+    Waiting(String),
+    Playing,
+    /// The tablet said no: "off" and the like.
+    Refused(String),
+}
+
+/// The second screen and the speakers, started and stopped from the window
+/// or the tray, on one node and one session with the tablet.
 struct Controller {
     status: Mutex<Status>,
     detail: Mutex<String>,
     stop: Mutex<Option<Arc<AtomicBool>>>,
     settings: Mutex<Settings>,
     ctx: Mutex<Option<egui::Context>>,
+    node: Mutex<Option<Node>>,
+    /// One connects at a time: the second finds the first's session.
+    connecting: Mutex<()>,
+    screen_on: AtomicBool,
+    sound: Mutex<Sound>,
+    sound_stop: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+/// Seconds, or until stop.
+fn wait(stop: &AtomicBool, seconds: u64) {
+    let until = Instant::now() + Duration::from_secs(seconds);
+    while !stop.load(Ordering::SeqCst) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 impl Controller {
@@ -93,18 +122,98 @@ impl Controller {
         }).ok();
     }
 
-    fn run(self: &Arc<Self>, settings: &Settings, stop: Arc<AtomicBool>) -> Result<(), String> {
+    /// The session with the tablet in use: the one there is, else a new one.
+    fn session(&self, settings: &Settings) -> Result<Arc<Session>, String> {
+        let _one = self.connecting.lock().unwrap();
         let (fingerprint, _name) = link::tablet(settings.tablet.as_deref())?;
         let address = Some(settings.address.trim()).filter(|a| !a.is_empty()).map(link::parse_address).transpose()?;
+        let node = {
+            let mut node = self.node.lock().unwrap();
+            if node.is_none() {
+                *node = Some(link::node()?);
+            }
+            node.clone().unwrap()
+        };
+        link::connect(&node, &fingerprint, address)
+    }
+
+    fn sound_on(&self) -> bool {
+        self.sound_stop.lock().unwrap().is_some()
+    }
+
+    fn sound(&self) -> Sound {
+        self.sound.lock().unwrap().clone()
+    }
+
+    fn set_sound(&self, sound: Sound) {
+        *self.sound.lock().unwrap() = sound;
+        self.repaint();
+    }
+
+    fn stop_sound(&self) {
+        if let Some(stop) = self.sound_stop.lock().unwrap().take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        self.set_sound(Sound::Off);
+    }
+
+    /// The PC's sound on the tablet whenever it is there, until stop_sound().
+    fn start_sound(self: &Arc<Self>) {
+        let stop = {
+            let mut slot = self.sound_stop.lock().unwrap();
+            if slot.is_some() {
+                return;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            *slot = Some(stop.clone());
+            stop
+        };
+        self.set_sound(Sound::Waiting(String::new()));
+        let me = self.clone();
+        std::thread::Builder::new().name("speakers".into()).spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let settings = me.settings.lock().unwrap().clone();
+                let session = match me.session(&settings) {
+                    Ok(session) => session,
+                    Err(e) => {
+                        if !stop.load(Ordering::SeqCst) {
+                            me.set_sound(Sound::Waiting(e));
+                        }
+                        wait(&stop, 5);
+                        continue;
+                    }
+                };
+                let playing = me.clone();
+                let result = speakers::run(session.clone(), stop.clone(), || playing.set_sound(Sound::Playing));
+                if !me.screen_on.load(Ordering::SeqCst) && stop.load(Ordering::SeqCst) {
+                    session.close();
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                match result {
+                    Ok(()) => wait(&stop, 1),
+                    Err(Problem::Refused(reason)) => {
+                        me.set_sound(Sound::Refused(reason));
+                        wait(&stop, 10);
+                    }
+                    Err(Problem::Other(e)) => {
+                        me.set_sound(Sound::Waiting(e));
+                        wait(&stop, 3);
+                    }
+                }
+            }
+        }).ok();
+    }
+
+    fn run(self: &Arc<Self>, settings: &Settings, stop: Arc<AtomicBool>) -> Result<(), String> {
         let monitors = capture::monitors()?;
         let monitor = settings.monitor.as_ref().and_then(|name| monitors.iter().position(|m| &m.name == name));
-        let node = link::node()?;
-        let session = link::connect(&node, &fingerprint, address);
+        let session = self.session(settings);
         if stop.load(Ordering::SeqCst) {
-            node.close();
             return Ok(());
         }
-        let session = session.inspect_err(|_| node.close())?;
+        let session = session?;
         let path = session.path().unwrap_or_default();
         let options = display::Options { monitor, fps: settings.fps, kbps: settings.kbps(), size: None, touch: settings.touch };
         let me = self.clone();
@@ -123,9 +232,13 @@ impl Controller {
                 }
             }
         });
+        self.screen_on.store(true, Ordering::SeqCst);
         let result = display::run(session.clone(), options, stop, reporter);
-        session.close();
-        node.close();
+        self.screen_on.store(false, Ordering::SeqCst);
+        // The session stays while the speakers use it.
+        if !self.sound_on() {
+            session.close();
+        }
         result
     }
 }
@@ -206,6 +319,7 @@ impl Drop for Pairing {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Screen,
+    Devices,
     Tablets,
     General,
 }
@@ -219,6 +333,7 @@ struct App {
     login: bool,
     quitting: Arc<AtomicBool>,
     tray_toggle: Option<tray_icon::menu::MenuItem>,
+    tray_sound: Option<tray_icon::menu::CheckMenuItem>,
     _tray: Option<tray_icon::TrayIcon>,
     shown_status: Option<bool>,
 }
@@ -283,32 +398,39 @@ impl App {
             })
         };
         let quitting = Arc::new(AtomicBool::new(false));
-        let (tray, tray_toggle) = Self::tray(controller.clone(), hwnd, quitting.clone(), &cc.egui_ctx);
+        let (tray, tray_toggle, tray_sound) = Self::tray(controller.clone(), hwnd, quitting.clone(), &cc.egui_ctx);
+        if controller.settings.lock().unwrap().speakers {
+            controller.start_sound();
+        }
         App {
             controller, page: Page::Screen, pairing: None, monitors: capture::monitors().unwrap_or_default(),
-            monitors_at: Instant::now(), login: settings::starts_at_login(), quitting, tray_toggle, _tray: tray,
+            monitors_at: Instant::now(), login: settings::starts_at_login(), quitting, tray_toggle, tray_sound, _tray: tray,
             shown_status: None,
         }
     }
 
     fn tray(controller: Arc<Controller>, hwnd: Option<isize>, quitting: Arc<AtomicBool>, ctx: &egui::Context)
-            -> (Option<tray_icon::TrayIcon>, Option<tray_icon::menu::MenuItem>) {
-        use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+            -> (Option<tray_icon::TrayIcon>, Option<tray_icon::menu::MenuItem>, Option<tray_icon::menu::CheckMenuItem>) {
+        use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
         use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
         let toggle = MenuItem::new(tr("Use as second screen"), true, None);
+        let sound = CheckMenuItem::new(tr("Tablet speakers"), true, controller.settings.lock().unwrap().speakers, None);
         let open = MenuItem::new(tr("Open Plus One"), true, None);
         let exit = MenuItem::new(tr("Exit"), true, None);
         let menu = Menu::new();
-        if menu.append_items(&[&toggle, &PredefinedMenuItem::separator(), &open, &exit]).is_err() {
-            return (None, None);
+        if menu.append_items(&[&toggle, &sound, &PredefinedMenuItem::separator(), &open, &exit]).is_err() {
+            return (None, None, None);
         }
-        let Ok(image) = tray_icon::Icon::from_rgba(icon(32), 32, 32) else { return (None, None) };
+        let Ok(image) = tray_icon::Icon::from_rgba(icon(32), 32, 32) else { return (None, None, None) };
         let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Plus One").with_icon(image).build().ok();
-        let (toggle_id, open_id, exit_id) = (toggle.id().clone(), open.id().clone(), exit.id().clone());
+        let (toggle_id, sound_id, open_id, exit_id) = (toggle.id().clone(), sound.id().clone(), open.id().clone(), exit.id().clone());
         let c = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == toggle_id {
                 controller.toggle();
+            } else if event.id == sound_id {
+                set_speakers(&controller, !controller.sound_on()); // (the menu ticks itself)
+                c.request_repaint();
             } else if event.id == open_id {
                 if let Some(h) = hwnd {
                     show_window(h);
@@ -317,6 +439,7 @@ impl App {
             } else if event.id == exit_id {
                 quitting.store(true, Ordering::SeqCst);
                 controller.stop();
+                controller.stop_sound();
                 // The second screen's threads let go of the pen and fingers.
                 let started = Instant::now();
                 while controller.busy() && started.elapsed() < Duration::from_secs(2) {
@@ -334,7 +457,7 @@ impl App {
                 c.request_repaint();
             }
         }));
-        (tray, Some(toggle))
+        (tray, Some(toggle), Some(sound))
     }
 
     fn settings(&self) -> Settings {
@@ -369,8 +492,14 @@ impl App {
             });
         });
         ui.separator();
-        for (page, title) in [(Page::Screen, tr("Second screen")), (Page::Tablets, tr("Tablets")), (Page::General, tr("General"))] {
-            let mark = if page == Page::Screen && self.controller.busy() { "  ●" } else { "" };
+        for (page, title) in [(Page::Screen, tr("Second screen")), (Page::Devices, tr("For the PC")), (Page::Tablets, tr("Tablets")),
+                              (Page::General, tr("General"))] {
+            let on = match page {
+                Page::Screen => self.controller.busy(),
+                Page::Devices => self.controller.sound() == Sound::Playing,
+                _ => false,
+            };
+            let mark = if on { "  •" } else { "" };
             if ui.add_sized([ui.available_width(), 30.0], egui::Button::selectable(self.page == page, format!("{title}{mark}"))).clicked() {
                 self.page = page;
             }
@@ -472,6 +601,43 @@ impl App {
         if s != before {
             self.save(s);
         }
+    }
+
+    fn devices_page(&mut self, ui: &mut egui::Ui) {
+        let mut s = self.settings();
+        group(ui, tr("Speakers"), |ui| {
+            if ui.checkbox(&mut s.speakers, tr("The PC's sound on the tablet")).changed() {
+                set_speakers(&self.controller, s.speakers);
+            }
+            let green = Color32::from_rgb(0x26, 0xa2, 0x69);
+            match self.controller.sound() {
+                Sound::Off => {}
+                Sound::Playing => {
+                    ui.label(RichText::new(tr("The PC's sound goes to the tablet")).color(green));
+                }
+                Sound::Waiting(why) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tr("Waiting for the tablet…"));
+                    });
+                    if !why.is_empty() {
+                        ui.label(RichText::new(why).small().weak());
+                    }
+                }
+                Sound::Refused(reason) if reason == "off" => {
+                    ui.label(RichText::new(tr("The speakers are off on the tablet: turn them on in Plus One there, under For the PC."))
+                        .color(Color32::from_rgb(0xe0, 0x1b, 0x24)));
+                }
+                Sound::Refused(reason) => {
+                    ui.label(RichText::new(tr("The tablet said no ({reason})").replace("{reason}", &reason))
+                        .color(Color32::from_rgb(0xe0, 0x1b, 0x24)));
+                }
+            }
+            ui.label(RichText::new(tr("The PC still plays on its own speakers too: mute it to hear the sound on the tablet alone. The PC's volume sets the tablet's.")).small().weak());
+        });
+        group(ui, tr("Camera and microphone"), |ui| {
+            ui.label(RichText::new(tr("Coming soon on Windows.")).small().weak());
+        });
     }
 
     fn tablets_page(&mut self, ui: &mut egui::Ui) {
@@ -632,6 +798,20 @@ impl PairState {
     }
 }
 
+/// The speakers on or off, remembered.
+fn set_speakers(controller: &Arc<Controller>, on: bool) {
+    {
+        let mut settings = controller.settings.lock().unwrap();
+        settings.speakers = on;
+        settings.save();
+    }
+    if on {
+        controller.start_sound();
+    } else {
+        controller.stop_sound();
+    }
+}
+
 fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(6.0);
     ui.label(RichText::new(title).strong().size(14.0));
@@ -655,6 +835,12 @@ impl eframe::App for App {
             }
             self.shown_status = Some(busy);
         }
+        if let Some(item) = &self.tray_sound {
+            let on = self.controller.sound_on();
+            if item.is_checked() != on {
+                item.set_checked(on);
+            }
+        }
         egui::SidePanel::left("sidebar").exact_width(220.0).resizable(false).show(ctx, |ui| self.sidebar(ui));
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -664,6 +850,7 @@ impl eframe::App for App {
                 } else {
                     match self.page {
                         Page::Screen => self.screen_page(ui),
+                        Page::Devices => self.devices_page(ui),
                         Page::Tablets => self.tablets_page(ui),
                         Page::General => self.general_page(ui),
                     }
@@ -684,7 +871,8 @@ fn main() -> eframe::Result {
     let background = std::env::args().any(|a| a == "--background");
     let controller = Arc::new(Controller {
         status: Mutex::new(Status::Idle), detail: Mutex::new(String::new()), stop: Mutex::new(None),
-        settings: Mutex::new(Settings::load()), ctx: Mutex::new(None),
+        settings: Mutex::new(Settings::load()), ctx: Mutex::new(None), node: Mutex::new(None), connecting: Mutex::new(()),
+        screen_on: AtomicBool::new(false), sound: Mutex::new(Sound::Off), sound_stop: Mutex::new(None),
     });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

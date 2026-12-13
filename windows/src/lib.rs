@@ -10,3 +10,4 @@ pub mod link;
 pub mod mf;
 pub mod pairing;
 pub mod settings;
+pub mod speakers;
